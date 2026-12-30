@@ -500,6 +500,63 @@ app.get('/api/profile/:wallet', async (req, res) => {
     }
 });
 
+app.get('/api/multiplayer/overview', async (req, res) => {
+    try {
+        let recentMatches = [];
+        let top1v1 = [];
+
+        if (dbType === 'mongo') {
+            if (MatchHistory) {
+                const rows = await MatchHistory.find({})
+                    .sort({ createdAt: -1 })
+                    .limit(5)
+                    .lean();
+                recentMatches = rows.map((m) => ({
+                    roomId: m.roomId,
+                    mode: m.mode || (m.stakeSkr > 0 ? 'stake' : 'free'),
+                    stakeSkr: m.stakeSkr || 0,
+                    payoutSkr: m.payoutSkr || 0,
+                    feeSkr: m.feeSkr || 0,
+                    winnerWallet: m.winnerWallet,
+                    winnerName: m.winnerName || formatShortWallet(m.winnerWallet),
+                    loserWallet: m.loserWallet,
+                    loserName: m.loserName || formatShortWallet(m.loserWallet),
+                    reason: m.reason || 'win',
+                    payoutSig: m.payoutSig || null,
+                    createdAt: m.createdAt
+                }));
+            }
+            if (User) {
+                const topUsers = await User.find({
+                    wallet: { $not: /^Guest/ },
+                    $or: [{ multiWins: { $gt: 0 } }, { multiLosses: { $gt: 0 } }]
+                })
+                    .sort({ multiWins: -1, multiLosses: 1, xp: -1 })
+                    .limit(5)
+                    .lean();
+
+                top1v1 = topUsers.map((u) => ({
+                    wallet: u.wallet,
+                    name: u.name || formatShortWallet(u.wallet),
+                    avatar: (u.avatar && typeof u.avatar === 'string' && u.avatar.length <= 60000) ? u.avatar : null,
+                    level: u.level || 1,
+                    wins: u.wins || 0,
+                    losses: u.losses || 0,
+                    singleWins: u.singleWins || 0,
+                    singleLosses: u.singleLosses || 0,
+                    multiWins: u.multiWins || 0,
+                    multiLosses: u.multiLosses || 0,
+                    xp: u.xp || 0
+                }));
+            }
+        }
+        return res.json({ recentMatches, top1v1 });
+    } catch (e) {
+        console.error('[MULTI-OVERVIEW] Error:', e.message);
+        return res.status(500).json({ recentMatches: [], top1v1: [] });
+    }
+});
+
 app.post('/api/escrow/build-stake-tx', async (req, res) => {
     try {
         if (!escrowKeyPair) {
