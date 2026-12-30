@@ -23,6 +23,7 @@ let db;   // LowDB Instance
 
 // Social Tracker
 const onlineWallets = new Map(); // wallet -> socketId
+const onlineUsersMap = new Map(); // socketId -> { socketId, wallet, name, avatar, level, wins, losses, status }
 
 // Check for MongoDB
 if (process.env.MONGO_URI) {
@@ -189,6 +190,13 @@ app.get('/leaderboard', async (req, res) => {
     }
 });
 
+app.get('/online-players', (req, res) => {
+    res.json({
+        count: io.sockets.sockets.size,
+        players: buildOnlinePlayersList()
+    });
+});
+
 const server = http.createServer(app);
 const io = new Server(server, {
     cors: {
@@ -202,6 +210,64 @@ let waitingPlayer = null;
 const activeLobbies = {};
 const games = {};
 const disconnectTimers = {};
+
+const formatShortWallet = (w) => {
+    if (!w) return 'Player';
+    if (w.startsWith('Guest')) return w;
+    return w.length > 10 ? `${w.slice(0, 4)}...${w.slice(-4)}` : w;
+};
+
+const getActiveMultiMatchInfo = (socketId, wallet) => {
+    for (const game of Object.values(games)) {
+        if (!game || !game.playerData) continue;
+        const entries = Object.entries(game.playerData);
+        const meEntry = entries.find(([pid, pdata]) => pid === socketId || (wallet && pdata && pdata.wallet === wallet));
+        if (meEntry) {
+            const oppEntry = entries.find(([pid]) => pid !== meEntry[0]);
+            const oppData = oppEntry ? oppEntry[1] : null;
+            const oppName = (oppData && oppData.name) ? oppData.name : formatShortWallet(oppData?.wallet);
+            return { inMulti: true, opponentName: oppName };
+        }
+    }
+    return { inMulti: false, opponentName: null };
+};
+
+const buildOnlinePlayersList = () => {
+    const byWallet = new Map();
+    for (const [sid, info] of onlineUsersMap.entries()) {
+        if (!io.sockets.sockets.has(sid)) {
+            onlineUsersMap.delete(sid);
+            continue;
+        }
+        if (!info || !info.wallet) continue;
+
+        const multiInfo = getActiveMultiMatchInfo(sid, info.wallet);
+        const effectiveStatus = multiInfo.inMulti ? 'multi' : (info.status === 'single' ? 'single' : 'available');
+        byWallet.set(info.wallet, {
+            wallet: info.wallet,
+            name: info.name || formatShortWallet(info.wallet),
+            avatar: info.avatar || null,
+            level: info.level || 1,
+            wins: info.wins || 0,
+            losses: info.losses || 0,
+            status: effectiveStatus,
+            opponentName: multiInfo.inMulti ? multiInfo.opponentName : null
+        });
+    }
+
+    const order = { available: 0, single: 1, multi: 2 };
+    return Array.from(byWallet.values()).sort((a, b) => {
+        const diff = (order[a.status] ?? 9) - (order[b.status] ?? 9);
+        if (diff !== 0) return diff;
+        return (b.level || 1) - (a.level || 1);
+    });
+};
+
+const broadcastOnlinePlayers = () => {
+    const players = buildOnlinePlayersList();
+    io.emit('online_players_update', players);
+    io.emit('online_count_update', { count: io.sockets.sockets.size });
+};
 
 // Helper to clear lobby for a specific socket OR wallet
 const clearLobby = (socketId, wallet = null) => {
@@ -243,6 +309,32 @@ io.on('connection', (socket) => {
 
     // Initial broadcast for this connection
     broadcastOnlineCount();
+    socket.emit('online_players_update', buildOnlinePlayersList());
+
+    socket.on('get_online_players', () => {
+        socket.emit('online_players_update', buildOnlinePlayersList());
+        socket.emit('online_count_update', { count: io.sockets.sockets.size });
+    });
+
+    socket.on('update_presence', (data) => {
+        const status = data?.status === 'single' ? 'single' : 'available';
+        const existing = onlineUsersMap.get(socket.id);
+        if (existing) {
+            existing.status = status;
+            onlineUsersMap.set(socket.id, existing);
+            broadcastOnlinePlayers();
+        }
+    });
+
+    socket.on('logout_user', () => {
+        if (socket.wallet && onlineWallets.get(socket.wallet) === socket.id) {
+            onlineWallets.delete(socket.wallet);
+        }
+        onlineUsersMap.delete(socket.id);
+        socket.wallet = null;
+        clearLobby(socket.id, null);
+        broadcastOnlinePlayers();
+    });
 
     // 0. CHECK ACTIVE GAME (Reconnection)
     socket.on('check_active_game', async (wallet) => {
@@ -374,6 +466,7 @@ io.on('connection', (socket) => {
             // Cleanup any active lobbies for both players (using wallet for reliability)
             clearLobby(opponent.socketId, opponent.userData?.wallet);
             clearLobby(socket.id, userData.wallet);
+            broadcastOnlinePlayers();
 
             setTimeout(() => {
                 io.to(opponent.socketId).emit('assign_color', 'white');
@@ -452,6 +545,7 @@ io.on('connection', (socket) => {
                 players: games[gameRoomId].playerData,
                 yourColor: 'red'
             });
+            broadcastOnlinePlayers();
 
             setTimeout(() => {
                 io.to(hostSocketId).emit('assign_color', 'white');
@@ -494,6 +588,7 @@ io.on('connection', (socket) => {
                     }
                 }
                 delete games[roomId];
+                broadcastOnlinePlayers();
             }
         }
     });
@@ -551,6 +646,7 @@ io.on('connection', (socket) => {
                 }
             }
             delete games[roomId];
+            broadcastOnlinePlayers();
         }
     });
 
@@ -578,6 +674,18 @@ io.on('connection', (socket) => {
                 // AGGRESSIVE: Clear any existing lobbies for this wallet (e.g. from a past stale connection)
                 clearLobby(socket.id, wallet);
 
+                const prevPresence = onlineUsersMap.get(socket.id);
+                onlineUsersMap.set(socket.id, {
+                    socketId: socket.id,
+                    wallet,
+                    name: user.name || name || formatShortWallet(wallet),
+                    avatar: user.avatar || null,
+                    level: user.level || 1,
+                    wins: user.wins || 0,
+                    losses: user.losses || 0,
+                    status: prevPresence?.status || 'available'
+                });
+
                 // Emit back authoritative stats from DB
                 socket.emit('user_profile_update', {
                     name: user.name,
@@ -589,7 +697,23 @@ io.on('connection', (socket) => {
                         level: user.level || 1
                     }
                 });
+                broadcastOnlinePlayers();
                 console.log(`[SERVER] Registered: ${wallet} (${socket.id}). OnlineWallets: ${onlineWallets.size}`);
+            } else if (wallet && wallet.startsWith('Guest')) {
+                socket.wallet = wallet;
+                onlineWallets.set(wallet, socket.id);
+                const prevPresence = onlineUsersMap.get(socket.id);
+                onlineUsersMap.set(socket.id, {
+                    socketId: socket.id,
+                    wallet,
+                    name: name || wallet,
+                    avatar: null,
+                    level: 1,
+                    wins: 0,
+                    losses: 0,
+                    status: prevPresence?.status || 'available'
+                });
+                broadcastOnlinePlayers();
             }
         } catch (err) {
             console.error(`[SERVER] Registration error for socket ${socket.id}:`, err);
@@ -600,19 +724,33 @@ io.on('connection', (socket) => {
     socket.on('invite_player', async ({ targetWallet, stake }) => {
         if (!socket.wallet) {
             console.error(`[INVITE] Blocked: Socket ${socket.id} tried to invite without a registered wallet.`);
-            socket.emit('invite_result', { response: 'error', message: 'You must be logged in to invite.' });
+            socket.emit('invite_result', { response: 'error', message: 'You must be logged in to challenge.' });
+            return;
+        }
+        if (targetWallet === socket.wallet) {
+            socket.emit('invite_result', { response: 'error', message: 'Cannot challenge yourself.' });
             return;
         }
 
         const targetSocketId = onlineWallets.get(targetWallet);
-        if (targetSocketId) {
-            const requesterProfile = await getUser(socket.wallet).catch(() => ({}));
+        if (targetSocketId && io.sockets.sockets.has(targetSocketId)) {
+            const targetPresence = onlineUsersMap.get(targetSocketId);
+            const targetMulti = getActiveMultiMatchInfo(targetSocketId, targetWallet);
+            if (targetMulti.inMulti || targetPresence?.status === 'single') {
+                socket.emit('invite_result', { response: 'busy', message: 'Player is currently busy in a match.' });
+                return;
+            }
+
+            const isGuestSender = socket.wallet.startsWith('Guest');
+            const requesterProfile = isGuestSender
+                ? { name: onlineUsersMap.get(socket.id)?.name || socket.wallet, avatar: null, level: 1, wins: 0, losses: 0, xp: 0 }
+                : await getUser(socket.wallet).catch(() => ({}));
             console.log(`[INVITE] ${socket.wallet} -> ${targetWallet} (${targetSocketId})`);
 
             socket.to(targetSocketId).emit('receive_invite', {
                 fromWallet: socket.wallet,
-                fromName: requesterProfile.name || socket.wallet.slice(0, 6),
-                avatar: requesterProfile.avatar,
+                fromName: requesterProfile.name || formatShortWallet(socket.wallet),
+                avatar: requesterProfile.avatar || null,
                 level: requesterProfile.level || 1,
                 stats: {
                     wins: requesterProfile.wins || 0,
@@ -629,6 +767,14 @@ io.on('connection', (socket) => {
         clearLobby(socket.id, socket.wallet);
     });
 
+    socket.on('cancel_invite', ({ targetWallet }) => {
+        if (!socket.wallet || !targetWallet) return;
+        const targetSocketId = onlineWallets.get(targetWallet);
+        if (targetSocketId) {
+            socket.to(targetSocketId).emit('invite_cancelled', { fromWallet: socket.wallet });
+        }
+    });
+
     socket.on('invite_response', async ({ fromWallet, response, myUserData, fromUserData }) => {
         if (!socket.wallet) return; // Guard against unregistered sockets
         const requesterSocketId = onlineWallets.get(fromWallet);
@@ -637,9 +783,13 @@ io.on('connection', (socket) => {
         if (requesterSocket && response === 'accept') {
             console.log(`[INVITE-ACCEPTED] ${socket.wallet} accepted invite from ${fromWallet}. Starting game...`);
 
-            // Fetch absolute latest data from DB to ensure sync is perfect
-            const profileA = await getUser(fromWallet); // Requester
-            const profileB = await getUser(socket.wallet); // Accepter
+            // Fetch absolute latest data from DB (or Guest presence)
+            const profileA = fromWallet.startsWith('Guest')
+                ? { name: onlineUsersMap.get(requesterSocketId)?.name || fromWallet, avatar: null, level: 1, wins: 0, losses: 0, xp: 0 }
+                : await getUser(fromWallet);
+            const profileB = socket.wallet.startsWith('Guest')
+                ? { name: onlineUsersMap.get(socket.id)?.name || socket.wallet, avatar: null, level: 1, wins: 0, losses: 0, xp: 0 }
+                : await getUser(socket.wallet);
 
             const gameRoomId = `invite_${fromWallet}_${socket.id}_${Date.now()}`;
             socket.join(gameRoomId);
@@ -651,18 +801,18 @@ io.on('connection', (socket) => {
                 playerData: {
                     [requesterSocketId]: {
                         wallet: fromWallet,
-                        name: profileA.name,
-                        avatar: profileA.avatar,
-                        level: profileA.level,
-                        stats: { wins: profileA.wins, losses: profileA.losses, xp: profileA.xp },
+                        name: profileA.name || formatShortWallet(fromWallet),
+                        avatar: profileA.avatar || null,
+                        level: profileA.level || 1,
+                        stats: { wins: profileA.wins || 0, losses: profileA.losses || 0, xp: profileA.xp || 0 },
                         color: 'white'
                     },
                     [socket.id]: {
                         wallet: socket.wallet,
-                        name: profileB.name,
-                        avatar: profileB.avatar,
-                        level: profileB.level,
-                        stats: { wins: profileB.wins, losses: profileB.losses, xp: profileB.xp },
+                        name: profileB.name || formatShortWallet(socket.wallet),
+                        avatar: profileB.avatar || null,
+                        level: profileB.level || 1,
+                        stats: { wins: profileB.wins || 0, losses: profileB.losses || 0, xp: profileB.xp || 0 },
                         color: 'red'
                     }
                 }
@@ -682,6 +832,7 @@ io.on('connection', (socket) => {
                 players: games[gameRoomId].playerData,
                 yourColor: 'red'
             });
+            broadcastOnlinePlayers();
 
             setTimeout(() => {
                 io.to(requesterSocketId).emit('assign_color', 'white');
@@ -689,9 +840,11 @@ io.on('connection', (socket) => {
             }, 500);
 
         } else if (requesterSocket) {
+            const responderName = onlineUsersMap.get(socket.id)?.name || formatShortWallet(socket.wallet);
             console.log(`[INVITE-RESPONSE] ${socket.wallet} -> ${fromWallet}: ${response}`);
             socket.to(requesterSocketId).emit('invite_result', {
                 fromWallet: socket.wallet,
+                fromName: responderName,
                 response
             });
         }
@@ -711,6 +864,7 @@ io.on('connection', (socket) => {
     });
 
     socket.on('disconnect', () => {
+        onlineUsersMap.delete(socket.id);
         if (socket.wallet) {
             // ONLY delete from maps if THIS socket is the one currently registered for this wallet
             if (onlineWallets.get(socket.wallet) === socket.id) {
@@ -721,10 +875,9 @@ io.on('connection', (socket) => {
             }
         }
 
-        // Broadcast online count after disconnect
-        const count = io.sockets.sockets.size;
-        io.emit('online_count_update', { count });
-        console.log(`[SERVER] Broadcasted online count after disconnect: ${count}`);
+        // Broadcast online count & players after disconnect
+        broadcastOnlinePlayers();
+        console.log(`[SERVER] Broadcasted online count after disconnect: ${io.sockets.sockets.size}`);
 
         if (waitingPlayer && waitingPlayer.socketId === socket.id) {
             waitingPlayer = null;
@@ -765,6 +918,7 @@ io.on('connection', (socket) => {
 
                                 io.to(roomId).emit('game_update', { type: 'opponent_disconnected', payload: {} });
                                 delete games[roomId];
+                                broadcastOnlinePlayers();
                             }
                             delete disconnectTimers[wallet];
                         }, 60000)
@@ -772,6 +926,7 @@ io.on('connection', (socket) => {
                 } else {
                     socket.to(roomId).emit('game_update', { type: 'opponent_disconnected', payload: {} });
                     delete games[roomId];
+                    broadcastOnlinePlayers();
                 }
                 break;
             }
@@ -783,9 +938,8 @@ const PORT = 3001;
 server.listen(PORT, () => {
     console.log(`SERVER RUNNING on port ${PORT}`);
 
-    // Periodically broadcast online count to keep everyone in sync
+    // Periodically broadcast online count & players to keep everyone in sync
     setInterval(() => {
-        const count = io.sockets.sockets.size;
-        io.emit('online_count_update', { count });
+        broadcastOnlinePlayers();
     }, 10000); // Every 10 seconds
 });
