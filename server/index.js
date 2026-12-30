@@ -153,6 +153,7 @@ const sendEscrowSkr = async (destWallet, amountSkr, reasonLabel = 'payout') => {
 let dbType = 'lowdb';
 let User; // Mongoose Model
 let StakeMatch; // Mongoose Model for SKR Staked Matches
+let MatchHistory; // Mongoose Model for ALL Multiplayer Matches (Free & Stake)
 let db;   // LowDB Instance
 
 // Social Tracker
@@ -183,10 +184,31 @@ if (process.env.MONGO_URI) {
         avatar: { type: String, default: null },
         wins: { type: Number, default: 0 },
         losses: { type: Number, default: 0 },
+        singleWins: { type: Number, default: 0 },
+        singleLosses: { type: Number, default: 0 },
+        multiWins: { type: Number, default: 0 },
+        multiLosses: { type: Number, default: 0 },
         xp: { type: Number, default: 0 },
         level: { type: Number, default: 1 }
     });
     User = mongoose.model('User', userSchema);
+
+    const matchHistorySchema = new mongoose.Schema({
+        roomId: { type: String, required: true, unique: true },
+        mode: { type: String, enum: ['free', 'stake'], default: 'free' },
+        stakeSkr: { type: Number, default: 0 },
+        totalPotSkr: { type: Number, default: 0 },
+        feeSkr: { type: Number, default: 0 },
+        payoutSkr: { type: Number, default: 0 },
+        winnerWallet: { type: String, required: true, index: true },
+        winnerName: { type: String, default: '' },
+        loserWallet: { type: String, required: true, index: true },
+        loserName: { type: String, default: '' },
+        reason: { type: String, default: 'win' },
+        payoutSig: { type: String, default: null },
+        createdAt: { type: Date, default: Date.now }
+    });
+    MatchHistory = mongoose.model('MatchHistory', matchHistorySchema);
 
     const stakeMatchSchema = new mongoose.Schema({
         roomId: { type: String, required: true, unique: true },
@@ -242,17 +264,71 @@ const getUser = async (wallet) => {
     }
 };
 
-const updateStats = async (wallet, result) => {
-    // result = 'win' or 'loss'
+const formatUserStats = (user) => ({
+    wins: user?.wins || 0,
+    losses: user?.losses || 0,
+    singleWins: user?.singleWins || 0,
+    singleLosses: user?.singleLosses || 0,
+    multiWins: user?.multiWins || 0,
+    multiLosses: user?.multiLosses || 0,
+    xp: user?.xp || 0,
+    level: user?.level || 1
+});
+
+const recordMultiplayerMatch = async ({ game, winnerData, loserData, reason = 'win', payoutSig = null }) => {
+    if (!game || !winnerData || !loserData) return;
+    if (!winnerData.wallet || !loserData.wallet) return;
+    if (winnerData.wallet.startsWith('Guest') || loserData.wallet.startsWith('Guest')) return;
+    const stakeSkr = Number(game.stakeSkr || 0);
+    const isStake = stakeSkr > 0;
+    const totalPotSkr = isStake ? roundSkr(stakeSkr * 2) : 0;
+    const feeSkr = isStake ? roundSkr(totalPotSkr * PLATFORM_FEE_RATE) : 0;
+    const payoutSkr = isStake ? roundSkr(totalPotSkr - feeSkr) : 0;
+
+    if (dbType === 'mongo' && MatchHistory) {
+        try {
+            await MatchHistory.updateOne(
+                { roomId: game.id },
+                {
+                    $setOnInsert: {
+                        roomId: game.id,
+                        mode: isStake ? 'stake' : 'free',
+                        stakeSkr,
+                        totalPotSkr,
+                        feeSkr,
+                        payoutSkr,
+                        winnerWallet: winnerData.wallet,
+                        winnerName: winnerData.name || formatShortWallet(winnerData.wallet),
+                        loserWallet: loserData.wallet,
+                        loserName: loserData.name || formatShortWallet(loserData.wallet),
+                        reason,
+                        createdAt: new Date()
+                    },
+                    ...(payoutSig ? { $set: { payoutSig } } : {})
+                },
+                { upsert: true }
+            );
+        } catch (err) {
+            console.error('[HISTORY] MatchHistory save error:', err.message);
+        }
+    }
+};
+
+const updateStats = async (wallet, result, mode = 'multi') => {
+    // result = 'win' or 'loss', mode = 'single' or 'multi'
     if (dbType === 'mongo') {
         const user = await User.findOne({ wallet });
         if (user) {
             if (result === 'win') {
                 user.wins += 1;
                 user.xp += 20;
+                if (mode === 'single') user.singleWins = (user.singleWins || 0) + 1;
+                else user.multiWins = (user.multiWins || 0) + 1;
             } else {
                 user.losses += 1;
                 user.xp += 5;
+                if (mode === 'single') user.singleLosses = (user.singleLosses || 0) + 1;
+                else user.multiLosses = (user.multiLosses || 0) + 1;
             }
             // Level up logic
             const newLevel = Math.floor(user.xp / 100) + 1;
@@ -260,7 +336,7 @@ const updateStats = async (wallet, result) => {
                 user.level = newLevel;
             }
             await user.save();
-            console.log(`[SERVER-MONGO] Updated stats for ${wallet}`);
+            console.log(`[SERVER-MONGO] Updated stats (${mode} ${result}) for ${wallet}`);
         }
     } else {
         const user = db.get('users').find({ wallet });
@@ -270,16 +346,20 @@ const updateStats = async (wallet, result) => {
             if (result === 'win') {
                 updates.wins = current.wins + 1;
                 updates.xp = current.xp + 20;
+                if (mode === 'single') updates.singleWins = (current.singleWins || 0) + 1;
+                else updates.multiWins = (current.multiWins || 0) + 1;
             } else {
                 updates.losses = current.losses + 1;
                 updates.xp = current.xp + 5;
+                if (mode === 'single') updates.singleLosses = (current.singleLosses || 0) + 1;
+                else updates.multiLosses = (current.multiLosses || 0) + 1;
             }
             const newLevel = Math.floor(updates.xp / 100) + 1;
             if (newLevel > current.level) {
                 updates.level = newLevel;
             }
             user.assign(updates).write();
-            console.log(`[SERVER-LOWDB] Updated stats for ${wallet}`);
+            console.log(`[SERVER-LOWDB] Updated stats (${mode} ${result}) for ${wallet}`);
         }
     }
 };
@@ -374,6 +454,49 @@ app.get('/api/escrow/matches', async (req, res) => {
         return res.json([]);
     } catch (e) {
         res.status(500).json({ error: e.message });
+    }
+});
+
+app.get('/api/profile/:wallet', async (req, res) => {
+    try {
+        const w = req.params.wallet;
+        if (!w || w.startsWith('Guest')) {
+            return res.status(400).json({ error: 'Invalid wallet' });
+        }
+        const user = await getUser(w);
+        let history = [];
+        if (dbType === 'mongo' && MatchHistory) {
+            const rows = await MatchHistory.find({
+                $or: [{ winnerWallet: w }, { loserWallet: w }]
+            }).sort({ createdAt: -1 }).limit(30).lean();
+
+            history = rows.map((m) => {
+                const won = m.winnerWallet === w;
+                return {
+                    roomId: m.roomId,
+                    mode: m.mode || (m.stakeSkr > 0 ? 'stake' : 'free'),
+                    result: won ? 'win' : 'loss',
+                    opponentWallet: won ? m.loserWallet : m.winnerWallet,
+                    opponentName: won ? (m.loserName || formatShortWallet(m.loserWallet)) : (m.winnerName || formatShortWallet(m.winnerWallet)),
+                    stakeSkr: m.stakeSkr || 0,
+                    payoutSkr: m.payoutSkr || 0,
+                    feeSkr: m.feeSkr || 0,
+                    reason: m.reason || 'win',
+                    payoutSig: m.payoutSig || null,
+                    createdAt: m.createdAt
+                };
+            });
+        }
+        return res.json({
+            wallet: user.wallet,
+            name: user.name || '',
+            avatar: (user.avatar && user.avatar.length <= 60000) ? user.avatar : null,
+            stats: formatUserStats(user),
+            history
+        });
+    } catch (e) {
+        console.error('[PROFILE-API] Error:', e.message);
+        return res.status(500).json({ error: e.message });
     }
 });
 
@@ -591,6 +714,11 @@ const settleStakedMatch = async (game, winnerSocketId, reason = 'win') => {
         } catch (dbErr) {
             console.error('[ESCROW-SETTLE] DB update error:', dbErr.message);
         }
+    }
+    if (dbType === 'mongo' && MatchHistory && result.signature) {
+        try {
+            await MatchHistory.updateOne({ roomId: game.id }, { $set: { payoutSig: result.signature } });
+        } catch (e) {}
     }
 
     const payload = {
@@ -943,23 +1071,29 @@ io.on('connection', (socket) => {
                     const wWallet = game.playerData[winnerSocketId].wallet;
 
                     if (lWallet && !lWallet.startsWith('Guest')) {
-                        await updateStats(lWallet, 'loss');
+                        await updateStats(lWallet, 'loss', 'multi');
                         const updatedL = await getUser(lWallet);
                         io.to(loserSocketId).emit('user_profile_update', {
                             name: updatedL.name,
                             avatar: updatedL.avatar,
-                            stats: { wins: updatedL.wins, losses: updatedL.losses, xp: updatedL.xp, level: updatedL.level }
+                            stats: formatUserStats(updatedL)
                         });
                     }
                     if (wWallet && !wWallet.startsWith('Guest')) {
-                        await updateStats(wWallet, 'win');
+                        await updateStats(wWallet, 'win', 'multi');
                         const updatedW = await getUser(wWallet);
                         io.to(winnerSocketId).emit('user_profile_update', {
                             name: updatedW.name,
                             avatar: updatedW.avatar,
-                            stats: { wins: updatedW.wins, losses: updatedW.losses, xp: updatedW.xp, level: updatedW.level }
+                            stats: formatUserStats(updatedW)
                         });
                     }
+                    await recordMultiplayerMatch({
+                        game,
+                        winnerData: game.playerData[winnerSocketId],
+                        loserData: game.playerData[loserSocketId],
+                        reason: 'resign'
+                    });
                     await settleStakedMatch(game, winnerSocketId, 'resign');
                 }
                 delete games[roomId];
@@ -1001,23 +1135,29 @@ io.on('connection', (socket) => {
 
                 if (wData && lData) {
                     if (wData.wallet && !wData.wallet.startsWith('Guest')) {
-                        await updateStats(wData.wallet, 'win');
+                        await updateStats(wData.wallet, 'win', 'multi');
                         const updatedW = await getUser(wData.wallet);
                         io.to(winnerSocketId).emit('user_profile_update', {
                             name: updatedW.name,
                             avatar: updatedW.avatar,
-                            stats: { wins: updatedW.wins, losses: updatedW.losses, xp: updatedW.xp, level: updatedW.level }
+                            stats: formatUserStats(updatedW)
                         });
                     }
                     if (lData.wallet && !lData.wallet.startsWith('Guest')) {
-                        await updateStats(lData.wallet, 'loss');
+                        await updateStats(lData.wallet, 'loss', 'multi');
                         const updatedL = await getUser(lData.wallet);
                         io.to(loserSocketId).emit('user_profile_update', {
                             name: updatedL.name,
                             avatar: updatedL.avatar,
-                            stats: { wins: updatedL.wins, losses: updatedL.losses, xp: updatedL.xp, level: updatedL.level }
+                            stats: formatUserStats(updatedL)
                         });
                     }
+                    await recordMultiplayerMatch({
+                        game,
+                        winnerData: wData,
+                        loserData: lData,
+                        reason: 'win'
+                    });
                 }
                 await settleStakedMatch(game, winnerSocketId, 'win');
             }
@@ -1052,11 +1192,14 @@ io.on('connection', (socket) => {
 
                 const user = await getUser(wallet);
 
-                // Update Profile if fields are provided AND NOT EMPTY
-                // This prevents names from being wiped by stale client cache
-                if ((name !== undefined && name !== '') || (avatar !== undefined && avatar !== null)) {
-                    await updateUserProfile(wallet, name, avatar);
-                    if (name) user.name = name;
+                // Lock identity to verified .skr domain: allow updating name ONLY if it is a .skr domain (or user has no .skr yet)
+                const incomingIsSkr = typeof name === 'string' && name.trim().toLowerCase().endsWith('.skr');
+                const existingIsSkr = typeof user.name === 'string' && user.name.trim().toLowerCase().endsWith('.skr');
+                const allowedName = (incomingIsSkr || (!existingIsSkr && name !== undefined && name !== '')) ? name : undefined;
+
+                if (allowedName !== undefined || (avatar !== undefined && avatar !== null)) {
+                    await updateUserProfile(wallet, allowedName, avatar);
+                    if (allowedName) user.name = allowedName;
                     if (avatar) user.avatar = avatar;
                 }
 
@@ -1067,7 +1210,7 @@ io.on('connection', (socket) => {
                 onlineUsersMap.set(socket.id, {
                     socketId: socket.id,
                     wallet,
-                    name: user.name || name || formatShortWallet(wallet),
+                    name: user.name || allowedName || formatShortWallet(wallet),
                     avatar: user.avatar || null,
                     level: user.level || 1,
                     wins: user.wins || 0,
@@ -1079,12 +1222,7 @@ io.on('connection', (socket) => {
                 socket.emit('user_profile_update', {
                     name: user.name,
                     avatar: user.avatar,
-                    stats: {
-                        wins: user.wins || 0,
-                        losses: user.losses || 0,
-                        xp: user.xp || 0,
-                        level: user.level || 1
-                    }
+                    stats: formatUserStats(user)
                 });
                 broadcastOnlinePlayers();
                 console.log(`[SERVER] Registered: ${wallet} (${socket.id}). OnlineWallets: ${onlineWallets.size}`);
@@ -1461,12 +1599,12 @@ io.on('connection', (socket) => {
     // 8. SINGLE PLAYER STATS
     socket.on('update_single_player_stats', async ({ wallet, result }) => {
         if (wallet && !wallet.startsWith('Guest')) {
-            await updateStats(wallet, result);
+            await updateStats(wallet, result, 'single');
             const user = await getUser(wallet);
             socket.emit('user_profile_update', {
                 name: user.name,
                 avatar: user.avatar,
-                stats: { wins: user.wins, losses: user.losses, xp: user.xp, level: user.level }
+                stats: formatUserStats(user)
             });
         }
     });
@@ -1522,14 +1660,21 @@ io.on('connection', (socket) => {
 
                                 if (winnerSocketId) {
                                     const wData = game.playerData[winnerSocketId];
+                                    const lData = game.playerData[socket.id] || { wallet, name: formatShortWallet(wallet) };
                                     if (wData && wData.wallet && !wData.wallet.startsWith('Guest')) {
-                                        await updateStats(wData.wallet, 'win');
+                                        await updateStats(wData.wallet, 'win', 'multi');
                                     }
+                                    await recordMultiplayerMatch({
+                                        game,
+                                        winnerData: wData,
+                                        loserData: lData,
+                                        reason: 'disconnect_forfeit'
+                                    });
                                     await settleStakedMatch(game, winnerSocketId, 'disconnect_forfeit');
                                 }
                                 // Update Loser (The one who disconnected)
                                 if (wallet && !wallet.startsWith('Guest')) {
-                                    await updateStats(wallet, 'loss');
+                                    await updateStats(wallet, 'loss', 'multi');
                                     // (Emit not possible here usually as socket is gone, but syncs on next join)
                                 }
 
