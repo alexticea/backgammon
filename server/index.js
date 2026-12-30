@@ -191,9 +191,11 @@ app.get('/leaderboard', async (req, res) => {
 });
 
 app.get('/online-players', (req, res) => {
+    const players = buildOnlinePlayersList();
     res.json({
-        count: io.sockets.sockets.size,
-        players: buildOnlinePlayersList()
+        count: players.length,
+        sockets: io.sockets.sockets.size,
+        players
     });
 });
 
@@ -266,7 +268,7 @@ const buildOnlinePlayersList = () => {
 const broadcastOnlinePlayers = () => {
     const players = buildOnlinePlayersList();
     io.emit('online_players_update', players);
-    io.emit('online_count_update', { count: io.sockets.sockets.size });
+    io.emit('online_count_update', { count: players.length, sockets: io.sockets.sockets.size });
 };
 
 // Helper to clear lobby for a specific socket OR wallet
@@ -300,27 +302,56 @@ const clearLobby = (socketId, wallet = null) => {
 io.on('connection', (socket) => {
     console.log('User connected:', socket.id);
 
-    // Send Online Count to all
-    const broadcastOnlineCount = () => {
-        const count = io.sockets.sockets.size;
-        io.emit('online_count_update', { count });
-        console.log(`[SERVER] Broadcasted online count: ${count}`);
-    };
-
     // Initial broadcast for this connection
-    broadcastOnlineCount();
-    socket.emit('online_players_update', buildOnlinePlayersList());
+    const initialPlayers = buildOnlinePlayersList();
+    socket.emit('online_players_update', initialPlayers);
+    socket.emit('online_count_update', { count: initialPlayers.length, sockets: io.sockets.sockets.size });
 
     socket.on('get_online_players', () => {
-        socket.emit('online_players_update', buildOnlinePlayersList());
-        socket.emit('online_count_update', { count: io.sockets.sockets.size });
+        const players = buildOnlinePlayersList();
+        socket.emit('online_players_update', players);
+        socket.emit('online_count_update', { count: players.length, sockets: io.sockets.sockets.size });
     });
 
-    socket.on('update_presence', (data) => {
+    socket.on('update_presence', async (data) => {
         const status = data?.status === 'single' ? 'single' : 'available';
-        const existing = onlineUsersMap.get(socket.id);
+        let existing = onlineUsersMap.get(socket.id);
+        if (!existing && data?.wallet) {
+            const w = data.wallet;
+            socket.wallet = w;
+            onlineWallets.set(w, socket.id);
+            existing = {
+                socketId: socket.id,
+                wallet: w,
+                name: data.name || formatShortWallet(w),
+                avatar: data.avatar || null,
+                level: 1,
+                wins: 0,
+                losses: 0,
+                status
+            };
+            onlineUsersMap.set(socket.id, existing);
+            broadcastOnlinePlayers();
+            if (!w.startsWith('Guest')) {
+                try {
+                    const user = await getUser(w);
+                    const latest = onlineUsersMap.get(socket.id);
+                    if (latest && latest.wallet === w) {
+                        latest.name = user.name || latest.name;
+                        latest.avatar = user.avatar || latest.avatar;
+                        latest.level = user.level || 1;
+                        latest.wins = user.wins || 0;
+                        latest.losses = user.losses || 0;
+                        onlineUsersMap.set(socket.id, latest);
+                        broadcastOnlinePlayers();
+                    }
+                } catch (e) {}
+            }
+            return;
+        }
         if (existing) {
             existing.status = status;
+            if (data?.name) existing.name = data.name;
             onlineUsersMap.set(socket.id, existing);
             broadcastOnlinePlayers();
         }
@@ -658,10 +689,23 @@ io.on('connection', (socket) => {
             const avatar = (typeof data === 'object' && 'avatar' in data) ? data.avatar : undefined;
 
             if (wallet && !wallet.startsWith('Guest')) {
-                const user = await getUser(wallet);
-
+                // Immediately mark user online before DB roundtrip so presence never lags or drops
                 socket.wallet = wallet;
                 onlineWallets.set(wallet, socket.id);
+                const prevPresence = onlineUsersMap.get(socket.id);
+                onlineUsersMap.set(socket.id, {
+                    socketId: socket.id,
+                    wallet,
+                    name: name || prevPresence?.name || formatShortWallet(wallet),
+                    avatar: avatar || prevPresence?.avatar || null,
+                    level: prevPresence?.level || 1,
+                    wins: prevPresence?.wins || 0,
+                    losses: prevPresence?.losses || 0,
+                    status: prevPresence?.status || 'available'
+                });
+                broadcastOnlinePlayers();
+
+                const user = await getUser(wallet);
 
                 // Update Profile if fields are provided AND NOT EMPTY
                 // This prevents names from being wiped by stale client cache
@@ -674,7 +718,7 @@ io.on('connection', (socket) => {
                 // AGGRESSIVE: Clear any existing lobbies for this wallet (e.g. from a past stale connection)
                 clearLobby(socket.id, wallet);
 
-                const prevPresence = onlineUsersMap.get(socket.id);
+                const latestPresence = onlineUsersMap.get(socket.id);
                 onlineUsersMap.set(socket.id, {
                     socketId: socket.id,
                     wallet,
@@ -683,7 +727,7 @@ io.on('connection', (socket) => {
                     level: user.level || 1,
                     wins: user.wins || 0,
                     losses: user.losses || 0,
-                    status: prevPresence?.status || 'available'
+                    status: latestPresence?.status || 'available'
                 });
 
                 // Emit back authoritative stats from DB
