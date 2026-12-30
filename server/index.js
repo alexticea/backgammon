@@ -55,6 +55,141 @@ app.get('/health', (req, res) => {
     });
 });
 
+// --- LIVE CRYPTO PRICES CACHE (BTC, ETH, SOL, SKR, BNB) ---
+const PRICE_CACHE_TTL = 12000;
+let priceCache = {
+    prices: {
+        BTC: null,
+        ETH: null,
+        SOL: null,
+        SKR: null,
+        BNB: null
+    },
+    updatedAt: 0
+};
+let priceFetchInFlight = null;
+
+async function fetchJsonWithTimeout(url, timeoutMs = 5500) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetch(url, {
+            signal: controller.signal,
+            headers: { 'Accept': 'application/json', 'User-Agent': 'Play24Backgammon/1.0' }
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return await resp.json();
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function refreshLivePrices() {
+    const next = { ...priceCache.prices };
+
+    // 1) Fetch BTC, ETH, SOL, BNB (KuCoin -> CoinGecko -> OKX fallback)
+    const majorPromise = (async () => {
+        try {
+            const kc = await fetchJsonWithTimeout('https://api.kucoin.com/api/v1/market/allTickers');
+            const list = kc?.data?.ticker || [];
+            const map = { 'BTC-USDT': 'BTC', 'ETH-USDT': 'ETH', 'SOL-USDT': 'SOL', 'BNB-USDT': 'BNB' };
+            let found = 0;
+            for (const row of list) {
+                const sym = map[row.symbol];
+                if (sym && row.last) {
+                    const price = parseFloat(row.last);
+                    const change24h = parseFloat(row.changeRate || '0') * 100;
+                    if (Number.isFinite(price) && price > 0) {
+                        next[sym] = { price, change24h: Number.isFinite(change24h) ? change24h : 0 };
+                        found++;
+                    }
+                }
+            }
+            if (found === 4) return;
+        } catch (e) { }
+
+        try {
+            const cg = await fetchJsonWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,binancecoin&vs_currencies=usd&include_24hr_change=true');
+            const cgMap = { bitcoin: 'BTC', ethereum: 'ETH', solana: 'SOL', binancecoin: 'BNB' };
+            let found = 0;
+            for (const [id, sym] of Object.entries(cgMap)) {
+                const entry = cg?.[id];
+                if (entry && Number.isFinite(entry.usd) && entry.usd > 0) {
+                    next[sym] = {
+                        price: entry.usd,
+                        change24h: Number.isFinite(entry.usd_24h_change) ? entry.usd_24h_change : 0
+                    };
+                    found++;
+                }
+            }
+            if (found === 4) return;
+        } catch (e) { }
+
+        try {
+            await Promise.all([
+                ['BTC-USDT', 'BTC'],
+                ['ETH-USDT', 'ETH'],
+                ['SOL-USDT', 'SOL'],
+                ['BNB-USDT', 'BNB']
+            ].map(async ([instId, sym]) => {
+                if (next[sym]) return;
+                const r = await fetchJsonWithTimeout(`https://www.okx.com/api/v5/market/ticker?instId=${instId}`);
+                const d = r?.data?.[0];
+                if (d && d.last) {
+                    const last = parseFloat(d.last);
+                    const open = parseFloat(d.open24h || d.last);
+                    const change24h = open > 0 ? ((last - open) / open) * 100 : 0;
+                    if (Number.isFinite(last) && last > 0) {
+                        next[sym] = { price: last, change24h };
+                    }
+                }
+            }));
+        } catch (e) { }
+    })();
+
+    // 2) Fetch SKR live price from DexScreener (Solana Seeker mint)
+    const skrPromise = (async () => {
+        try {
+            const ds = await fetchJsonWithTimeout(`https://api.dexscreener.com/latest/dex/tokens/${SKR_MINT_STR}`);
+            const pairs = Array.isArray(ds?.pairs) ? ds.pairs : [];
+            if (pairs.length > 0) {
+                pairs.sort((a, b) => (Number(b?.liquidity?.usd || 0) - Number(a?.liquidity?.usd || 0)));
+                const best = pairs[0];
+                const price = parseFloat(best?.priceUsd);
+                const change24h = parseFloat(best?.priceChange?.h24 ?? '0');
+                if (Number.isFinite(price) && price > 0) {
+                    next.SKR = {
+                        price,
+                        change24h: Number.isFinite(change24h) ? change24h : 0
+                    };
+                }
+            }
+        } catch (e) { }
+    })();
+
+    await Promise.allSettled([majorPromise, skrPromise]);
+    priceCache = { prices: next, updatedAt: Date.now() };
+    return priceCache;
+}
+
+app.get('/api/prices', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const now = Date.now();
+        if (now - priceCache.updatedAt > PRICE_CACHE_TTL || !priceCache.prices.BTC || !priceCache.prices.SKR) {
+            if (!priceFetchInFlight) {
+                priceFetchInFlight = refreshLivePrices().finally(() => {
+                    priceFetchInFlight = null;
+                });
+            }
+            await priceFetchInFlight;
+        }
+        res.json(priceCache);
+    } catch (e) {
+        res.json(priceCache);
+    }
+});
+
 app.get('/.well-known/assetlinks.json', (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.json([
