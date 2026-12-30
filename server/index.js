@@ -509,7 +509,7 @@ app.get('/api/multiplayer/overview', async (req, res) => {
             if (MatchHistory) {
                 const rows = await MatchHistory.find({})
                     .sort({ createdAt: -1 })
-                    .limit(5)
+                    .limit(30)
                     .lean();
                 recentMatches = rows.map((m) => ({
                     roomId: m.roomId,
@@ -532,7 +532,7 @@ app.get('/api/multiplayer/overview', async (req, res) => {
                     $or: [{ multiWins: { $gt: 0 } }, { multiLosses: { $gt: 0 } }]
                 })
                     .sort({ multiWins: -1, multiLosses: 1, xp: -1 })
-                    .limit(5)
+                    .limit(30)
                     .lean();
 
                 top1v1 = topUsers.map((u) => ({
