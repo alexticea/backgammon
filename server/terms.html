@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Terms of Service — Play24 Backgammon</title>
+    <meta name="description" content="Terms of Service for Play24 Backgammon (com.backgammon.solana) on Solana Mobile.">
+    <link rel="icon" type="image/png" href="/favicon.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg: #120D0A;
+            --surface: #1F1713;
+            --border: rgba(232, 224, 213, 0.1);
+            --border-gold: rgba(212, 175, 55, 0.34);
+            --text: #F5EFE8;
+            --muted: #A1887F;
+            --dim: #8D6E63;
+            --crimson: #D32F2F;
+            --gold: #FFD700;
+            --emerald: #66BB6A;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            background: var(--bg); color: var(--text);
+            font-family: 'Outfit', -apple-system, BlinkMacSystemFont, sans-serif;
+            line-height: 1.7; min-height: 100vh; display: flex; flex-direction: column;
+            background-image:
+                radial-gradient(circle at 18% 12%, rgba(211, 47, 47, 0.12), transparent 40%),
+                radial-gradient(circle at 82% 18%, rgba(212, 175, 55, 0.09), transparent 42%);
+        }
+        a { color: inherit; text-decoration: none; }
+        .container { width: 100%; max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+        header { position: sticky; top: 0; z-index: 50; background: rgba(18, 13, 10, 0.88); backdrop-filter: blur(14px); border-bottom: 1px solid var(--border); }
+        .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 68px; gap: 16px; }
+        .brand { display: flex; align-items: center; gap: 11px; }
+        .brand img { width: 34px; height: 34px; border-radius: 9px; border: 1px solid var(--border-gold); }
+        .brand-title { font-size: 16px; font-weight: 800; }
+        .brand-title .red { color: var(--crimson); }
+        .brand-title .white { color: #FFF; }
+        .nav-links { display: flex; align-items: center; gap: 22px; font-size: 13px; font-weight: 600; color: var(--muted); }
+        .nav-links a:hover, .nav-links a.active { color: var(--gold); }
+        .nav-pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 13px; border-radius: 999px; background: rgba(31, 23, 19, 0.94); border: 1px solid var(--border-gold); color: var(--gold); font-size: 11px; font-weight: 800; letter-spacing: 0.8px; }
+        .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+        main { flex: 1; padding: 36px 0 48px; }
+        .doc-wrap { max-width: 840px; margin: 0 auto; }
+        .back-pill { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border-gold); color: var(--text); font-size: 12px; font-weight: 700; margin-bottom: 18px; }
+        .back-pill:hover { color: var(--gold); }
+        .doc-card { background: var(--surface); border: 1px solid var(--border-gold); border-radius: 22px; padding: 38px 36px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45); }
+        .doc-kicker { display: inline-block; font-size: 10.5px; font-weight: 800; letter-spacing: 1.4px; text-transform: uppercase; color: var(--gold); background: rgba(255, 215, 0, 0.1); border: 1px solid var(--border-gold); padding: 4px 11px; border-radius: 999px; margin-bottom: 14px; }
+        .doc-card h1 { font-size: clamp(26px, 4vw, 36px); font-weight: 900; margin-bottom: 6px; }
+        .doc-meta { font-size: 12.5px; color: var(--dim); font-weight: 600; padding-bottom: 22px; margin-bottom: 24px; border-bottom: 1px solid var(--border); }
+        .doc-card h2 { font-size: 16px; font-weight: 800; color: var(--text); margin-top: 26px; margin-bottom: 10px; padding-left: 12px; border-left: 3px solid var(--crimson); }
+        .doc-card p, .doc-card li { font-size: 14px; color: var(--muted); margin-bottom: 12px; }
+        .doc-card ul { margin: 8px 0 16px 20px; }
+        .highlight { color: var(--text); font-weight: 700; }
+        footer { border-top: 1px solid var(--border); padding: 28px 0 42px; color: var(--dim); font-size: 12.5px; }
+        .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px; }
+        .footer-links { display: flex; flex-wrap: wrap; gap: 18px; font-weight: 600; }
+        .footer-links a:hover { color: var(--gold); }
+        @media (max-width: 720px) { .nav-links { display: none; } .doc-card { padding: 26px 20px; } }
+    </style>
+</head>
+
+<body>
+    <header>
+        <div class="container nav-inner">
+            <a href="/" class="brand">
+                <img src="/favicon.png" alt="Play24 Backgammon Icon">
+                <span class="brand-title"><span class="red">Play</span><span class="white">24</span> Backgammon</span>
+            </a>
+            <nav class="nav-links">
+                <a href="/">Home</a>
+                <a href="/terms" class="active">Terms</a>
+                <a href="/privacy">Privacy</a>
+                <a href="/copyright">Copyright</a>
+            </nav>
+            <span class="nav-pill"><span class="dot"></span>SOLANA MOBILE</span>
+        </div>
+    </header>
+
+    <main class="container">
+        <div class="doc-wrap">
+            <a href="/" class="back-pill">← Back to Play24 Backgammon</a>
+
+            <article class="doc-card">
+                <span class="doc-kicker">Legal Documentation</span>
+                <h1>Terms of Service</h1>
+                <div class="doc-meta">Last Updated: December 2026 &nbsp;•&nbsp; Play24 Backgammon (<code>com.backgammon.solana</code>)</div>
+
+                <p>Welcome to <span class="highlight">Play24 Backgammon</span> ("App", "dApp", "Service"), built for Solana Mobile and Seeker. By accessing or using Play24 Backgammon, you agree to these Terms of Service.</p>
+
+                <h2>1. Non-Custodial Wallet Access</h2>
+                <p>Play24 Backgammon connects via Solana Mobile Wallet Adapter (MWA 2.0 + SIWS). We never have access to your private keys or seed phrase. Every on-chain transaction is explicitly reviewed and signed by you inside your wallet (Seed Vault, Phantom, or Solflare).</p>
+
+                <h2>2. Free Play &amp; SKR Escrow 1v1 Duels</h2>
+                <ul>
+                    <li><span class="highlight">Free Matches:</span> Players may challenge each other in 1v1 Free Play or play Single Player AI with zero on-chain stakes.</li>
+                    <li><span class="highlight">SKR Staked Matches:</span> Both players voluntarily deposit an equal agreed amount of SKR into the Solana Mainnet Escrow wallet prior to match start.</li>
+                    <li><span class="highlight">5% Platform Fee:</span> Upon match completion (victory, resignation, or 60-second disconnect forfeit), 95% of the combined pot is automatically transferred on-chain to the winner's wallet, and 5% is retained as a platform maintenance fee.</li>
+                    <li><span class="highlight">Automatic Refunds:</span> If a staked match is cancelled or times out before both players complete their deposits, any deposited SKR is automatically refunded to the sender's wallet.</li>
+                </ul>
+
+                <h2>3. Fair Play &amp; Verified .skr Identity</h2>
+                <p>Player names are bound to your verified <code>.skr</code> domain or Solana public key. Attempting to exploit matchmaking, tamper with game state, or manipulate disconnections may result in forfeiture or restriction from multiplayer rankings.</p>
+
+                <h2>4. Blockchain &amp; Network Risks</h2>
+                <p>Solana transactions are irreversible once confirmed on-chain. You are responsible for ensuring sufficient SOL for network fees and complying with the laws of your jurisdiction regarding skill-based digital token games.</p>
+
+                <h2>5. Contact</h2>
+                <p>For support or legal inquiries regarding Play24 Backgammon, contact <span class="highlight">alexticea@play24.ro</span>.</p>
+            </article>
+        </div>
+    </main>
+
+    <footer>
+        <div class="container footer-inner">
+            <span>© 2026 Play24 Backgammon · Solana Mobile</span>
+            <div class="footer-links">
+                <a href="/">Home</a>
+                <a href="/terms">Terms</a>
+                <a href="/privacy">Privacy</a>
+                <a href="/copyright">Copyright</a>
+            </div>
+        </div>
+    </footer>
+</body>
+
+</html>

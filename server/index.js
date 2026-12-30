@@ -9,6 +9,7 @@ try {
 
 const express = require('express');
 const http = require('http');
+const path = require('path');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const mongoose = require('mongoose');
@@ -26,6 +27,49 @@ const bs58 = bs58Pkg.default || bs58Pkg;
 const app = express();
 app.use(cors());
 app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+
+// Official Website, Legal Documentation & Solana Mobile Digital Asset Links
+app.get('/', (req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+app.get('/terms', (req, res) => {
+    res.sendFile(path.join(__dirname, 'terms.html'));
+});
+
+app.get('/privacy', (req, res) => {
+    res.sendFile(path.join(__dirname, 'privacy.html'));
+});
+
+app.get('/copyright', (req, res) => {
+    res.sendFile(path.join(__dirname, 'copyright.html'));
+});
+
+app.get('/health', (req, res) => {
+    res.json({
+        status: 'ok',
+        app: 'Play24 Backgammon',
+        package: 'com.backgammon.solana',
+        escrowEnabled: !!escrowKeyPair
+    });
+});
+
+app.get('/.well-known/assetlinks.json', (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.json([
+        {
+            relation: ['delegate_permission/common.handle_all_urls'],
+            target: {
+                namespace: 'android_app',
+                package_name: 'com.backgammon.solana',
+                sha256_cert_fingerprints: [
+                    'FA:C6:17:45:DC:09:03:78:6F:B9:ED:E6:2A:96:2B:39:9F:73:48:F0:BB:6F:89:9B:83:32:66:75:91:03:3B:9C'
+                ]
+            }
+        }
+    ]);
+});
 
 // --- SOLANA MAINNET SKR ESCROW SETUP ---
 const SKR_MINT_STR = 'SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3';
