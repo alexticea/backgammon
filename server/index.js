@@ -242,7 +242,7 @@ const buildOnlinePlayersList = () => {
             onlineUsersMap.delete(sid);
             continue;
         }
-        if (!info || !info.wallet) continue;
+        if (!info || !info.wallet || info.wallet.startsWith('Guest')) continue;
 
         const multiInfo = getActiveMultiMatchInfo(sid, info.wallet);
         const effectiveStatus = multiInfo.inMulti ? 'multi' : (info.status === 'single' ? 'single' : 'available');
@@ -316,8 +316,9 @@ io.on('connection', (socket) => {
 
     socket.on('update_presence', async (data) => {
         const status = data?.status === 'single' ? 'single' : 'available';
+        if (data?.wallet && data.wallet.startsWith('Guest')) return;
         let existing = onlineUsersMap.get(socket.id);
-        if (!existing && data?.wallet) {
+        if (!existing && data?.wallet && !data.wallet.startsWith('Guest')) {
             const w = data.wallet;
             socket.wallet = w;
             onlineWallets.set(w, socket.id);
@@ -744,21 +745,6 @@ io.on('connection', (socket) => {
                 });
                 broadcastOnlinePlayers();
                 console.log(`[SERVER] Registered: ${wallet} (${socket.id}). OnlineWallets: ${onlineWallets.size}`);
-            } else if (wallet && wallet.startsWith('Guest')) {
-                socket.wallet = wallet;
-                onlineWallets.set(wallet, socket.id);
-                const prevPresence = onlineUsersMap.get(socket.id);
-                onlineUsersMap.set(socket.id, {
-                    socketId: socket.id,
-                    wallet,
-                    name: name || wallet,
-                    avatar: null,
-                    level: 1,
-                    wins: 0,
-                    losses: 0,
-                    status: prevPresence?.status || 'available'
-                });
-                broadcastOnlinePlayers();
             }
         } catch (err) {
             console.error(`[SERVER] Registration error for socket ${socket.id}:`, err);
