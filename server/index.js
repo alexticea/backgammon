@@ -12,13 +12,147 @@ const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const mongoose = require('mongoose');
+const { Connection, Keypair, PublicKey, Transaction, clusterApiUrl } = require('@solana/web3.js');
+const {
+    getAssociatedTokenAddress,
+    createAssociatedTokenAccountInstruction,
+    createAssociatedTokenAccountIdempotentInstruction,
+    createTransferInstruction,
+    getAccount
+} = require('@solana/spl-token');
+const bs58Pkg = require('bs58');
+const bs58 = bs58Pkg.default || bs58Pkg;
 
 const app = express();
 app.use(cors());
+app.use(express.json());
+
+// --- SOLANA MAINNET SKR ESCROW SETUP ---
+const SKR_MINT_STR = 'SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3';
+const SKR_MINT = new PublicKey(SKR_MINT_STR);
+const SKR_MULTIPLIER = 1_000_000; // 6 decimals
+const PLATFORM_FEE_RATE = 0.05;   // 5% platform fee
+const SOLANA_RPC = process.env.SOLANA_RPC || clusterApiUrl('mainnet-beta');
+const connection = new Connection(SOLANA_RPC, 'confirmed');
+
+let escrowKeyPair = null;
+if (process.env.ESCROW_PRIVATE_KEY) {
+    try {
+        const rawKey = process.env.ESCROW_PRIVATE_KEY.trim();
+        const secretKey = rawKey.startsWith('[')
+            ? Uint8Array.from(JSON.parse(rawKey))
+            : bs58.decode(rawKey);
+        escrowKeyPair = Keypair.fromSecretKey(secretKey);
+        console.log(`[ESCROW] Solana Escrow Wallet Loaded: ${escrowKeyPair.publicKey.toBase58()}`);
+    } catch (e) {
+        console.error('[ESCROW] Failed to parse ESCROW_PRIVATE_KEY:', e.message);
+    }
+} else {
+    console.warn('[ESCROW] ESCROW_PRIVATE_KEY not set — SKR staked challenges disabled until configured.');
+}
+
+const usedDepositSignatures = new Set();
+const pendingInvites = new Map(); // `${fromWallet}->${targetWallet}` -> { stakeSkr, createdAt }
+const pendingStakeRooms = {};     // roomId -> { roomId, stakeSkr, totalPotSkr, feeSkr, payoutSkr, escrowWallet, players, timeout }
+
+const roundSkr = (val) => Math.round(Number(val) * 10000) / 10000;
+
+const verifySkrDeposit = async (signature, expectedSenderWallet, expectedSkrAmount) => {
+    if (!escrowKeyPair) return { verified: false, reason: 'Escrow wallet not configured.' };
+    if (!signature || typeof signature !== 'string') return { verified: false, reason: 'Missing transaction signature.' };
+    if (usedDepositSignatures.has(signature)) return { verified: false, reason: 'Transaction signature already used.' };
+
+    const escrowAddr = escrowKeyPair.publicKey.toBase58();
+
+    for (let attempt = 1; attempt <= 15; attempt++) {
+        try {
+            const tx = await connection.getParsedTransaction(signature, {
+                commitment: 'confirmed',
+                maxSupportedTransactionVersion: 0
+            });
+            if (tx && tx.meta) {
+                if (tx.meta.err) {
+                    return { verified: false, reason: 'Transaction failed on-chain.' };
+                }
+
+                const pre = tx.meta.preTokenBalances || [];
+                const post = tx.meta.postTokenBalances || [];
+
+                const sumForOwner = (list, owner) => list
+                    .filter(b => b.mint === SKR_MINT_STR && b.owner === owner)
+                    .reduce((acc, b) => acc + Number(b.uiTokenAmount?.uiAmount || 0), 0);
+
+                const escrowDelta = sumForOwner(post, escrowAddr) - sumForOwner(pre, escrowAddr);
+                const senderDelta = sumForOwner(pre, expectedSenderWallet) - sumForOwner(post, expectedSenderWallet);
+
+                console.log(`[ESCROW-VERIFY] sig=${signature.slice(0, 12)}... escrowDelta=${escrowDelta} senderDelta=${senderDelta} expected=${expectedSkrAmount}`);
+
+                if (escrowDelta >= expectedSkrAmount - 0.0001 && senderDelta >= expectedSkrAmount - 0.0001) {
+                    usedDepositSignatures.add(signature);
+                    return { verified: true, actualAmount: escrowDelta };
+                }
+                return {
+                    verified: false,
+                    reason: `Deposit mismatch: received ${escrowDelta.toFixed(4)} SKR, expected ${expectedSkrAmount} SKR.`
+                };
+            }
+        } catch (e) {
+            console.warn(`[ESCROW-VERIFY] Attempt ${attempt} error:`, e.message);
+        }
+        await new Promise(r => setTimeout(r, 1800));
+    }
+    return { verified: false, reason: 'Transaction not confirmed on Solana Mainnet in time.' };
+};
+
+const sendEscrowSkr = async (destWallet, amountSkr, reasonLabel = 'payout') => {
+    if (!escrowKeyPair) return { success: false, error: 'Escrow wallet not configured.' };
+    const cleanAmount = roundSkr(amountSkr);
+    const amountUnits = BigInt(Math.round(cleanAmount * SKR_MULTIPLIER));
+    if (amountUnits <= 0n) return { success: false, error: 'Invalid payout amount.' };
+
+    const escrowPubkey = escrowKeyPair.publicKey;
+    const destPubkey = new PublicKey(destWallet);
+    const fromAta = await getAssociatedTokenAddress(SKR_MINT, escrowPubkey);
+    const toAta = await getAssociatedTokenAddress(SKR_MINT, destPubkey);
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            const tx = new Transaction();
+            try {
+                await getAccount(connection, toAta);
+            } catch (e) {
+                tx.add(createAssociatedTokenAccountInstruction(escrowPubkey, toAta, destPubkey, SKR_MINT));
+            }
+            tx.add(createTransferInstruction(fromAta, toAta, escrowPubkey, amountUnits));
+
+            const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+            tx.recentBlockhash = blockhash;
+            tx.feePayer = escrowPubkey;
+            tx.sign(escrowKeyPair);
+
+            const sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 3 });
+            console.log(`[ESCROW-${reasonLabel.toUpperCase()}] Sent ${cleanAmount} SKR to ${destWallet} | sig=${sig}`);
+
+            try {
+                await connection.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, 'confirmed');
+            } catch (confErr) {
+                console.warn(`[ESCROW-${reasonLabel.toUpperCase()}] Confirm wait warning (tx sent):`, confErr.message);
+            }
+            return { success: true, signature: sig };
+        } catch (err) {
+            lastErr = err;
+            console.error(`[ESCROW-${reasonLabel.toUpperCase()}] Attempt ${attempt} failed:`, err.message);
+            await new Promise(r => setTimeout(r, 1200));
+        }
+    }
+    return { success: false, error: lastErr ? lastErr.message : 'Transfer failed.' };
+};
 
 // --- DATABASE SETUP ---
 let dbType = 'lowdb';
 let User; // Mongoose Model
+let StakeMatch; // Mongoose Model for SKR Staked Matches
 let db;   // LowDB Instance
 
 // Social Tracker
@@ -53,6 +187,29 @@ if (process.env.MONGO_URI) {
         level: { type: Number, default: 1 }
     });
     User = mongoose.model('User', userSchema);
+
+    const stakeMatchSchema = new mongoose.Schema({
+        roomId: { type: String, required: true, unique: true },
+        stakeSkr: { type: Number, required: true },
+        totalPotSkr: { type: Number, required: true },
+        feeSkr: { type: Number, required: true },
+        payoutSkr: { type: Number, required: true },
+        whiteWallet: { type: String, required: true },
+        whiteName: { type: String, default: '' },
+        whiteDepositSig: { type: String, default: null },
+        redWallet: { type: String, required: true },
+        redName: { type: String, default: '' },
+        redDepositSig: { type: String, default: null },
+        status: { type: String, default: 'playing' }, // playing, paid, payout_failed, refunded
+        winnerWallet: { type: String, default: null },
+        winnerName: { type: String, default: null },
+        payoutSig: { type: String, default: null },
+        payoutError: { type: String, default: null },
+        settleReason: { type: String, default: null },
+        createdAt: { type: Date, default: Date.now },
+        updatedAt: { type: Date, default: Date.now }
+    });
+    StakeMatch = mongoose.model('StakeMatch', stakeMatchSchema);
 } else {
     console.log('[SERVER] No MONGO_URI. Using local LowDB (db.json). NOT PERSISTENT ON RENDER!');
     const low = require('lowdb');
@@ -199,6 +356,86 @@ app.get('/online-players', (req, res) => {
     });
 });
 
+app.get('/escrow-info', (req, res) => {
+    res.json({
+        enabled: !!escrowKeyPair,
+        escrowWallet: escrowKeyPair ? escrowKeyPair.publicKey.toBase58() : null,
+        skrMint: SKR_MINT_STR,
+        feePercent: Math.round(PLATFORM_FEE_RATE * 100)
+    });
+});
+
+app.get('/api/escrow/matches', async (req, res) => {
+    try {
+        if (dbType === 'mongo' && StakeMatch) {
+            const list = await StakeMatch.find({}).sort({ createdAt: -1 }).limit(20).lean();
+            return res.json(list);
+        }
+        return res.json([]);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.post('/api/escrow/build-stake-tx', async (req, res) => {
+    try {
+        if (!escrowKeyPair) {
+            return res.status(503).json({ error: 'Escrow wallet is not configured on the server yet.' });
+        }
+        const { wallet, stakeSkr } = req.body || {};
+        const numericStake = Number(stakeSkr);
+        if (!wallet || typeof wallet !== 'string') {
+            return res.status(400).json({ error: 'Missing wallet address.' });
+        }
+        if (!Number.isFinite(numericStake) || numericStake <= 0 || numericStake > 100000) {
+            return res.status(400).json({ error: 'Invalid SKR stake amount.' });
+        }
+
+        const playerPubkey = new PublicKey(wallet);
+        const escrowPubkey = escrowKeyPair.publicKey;
+        const fromAta = await getAssociatedTokenAddress(SKR_MINT, playerPubkey);
+        const toAta = await getAssociatedTokenAddress(SKR_MINT, escrowPubkey);
+        const amountUnits = BigInt(Math.round(numericStake * SKR_MULTIPLIER));
+
+        // Check player's SKR balance before building transaction
+        try {
+            const playerAcc = await getAccount(connection, fromAta);
+            if (playerAcc.amount < amountUnits) {
+                const haveSkr = Number(playerAcc.amount) / SKR_MULTIPLIER;
+                return res.status(400).json({
+                    error: `Insufficient SKR balance (have ${haveSkr.toFixed(2)} SKR, need ${numericStake} SKR).`
+                });
+            }
+        } catch (e) {
+            return res.status(400).json({ error: `No SKR token account found for your wallet (need ${numericStake} SKR).` });
+        }
+
+        const tx = new Transaction();
+        // Only add ATA creation if escrow ATA doesn't exist yet — keeps tx compact (1 instruction) for Blowfish/Lighthouse
+        try {
+            await getAccount(connection, toAta);
+        } catch (e) {
+            tx.add(createAssociatedTokenAccountIdempotentInstruction(playerPubkey, toAta, escrowPubkey, SKR_MINT));
+        }
+
+        tx.add(createTransferInstruction(fromAta, toAta, playerPubkey, amountUnits));
+
+        const { blockhash } = await connection.getLatestBlockhash('confirmed');
+        tx.recentBlockhash = blockhash;
+        tx.feePayer = playerPubkey;
+
+        const serialized = tx.serialize({ requireAllSignatures: false, verifySignatures: false });
+        return res.json({
+            transactionBase64: serialized.toString('base64'),
+            escrowWallet: escrowPubkey.toBase58(),
+            stakeSkr: numericStake
+        });
+    } catch (e) {
+        console.error('[ESCROW-BUILD-TX] Error:', e);
+        return res.status(500).json({ error: e.message || 'Failed to build SKR stake transaction.' });
+    }
+});
+
 const server = http.createServer(app);
 const io = new Server(server, {
     maxHttpBufferSize: 5e6,
@@ -270,6 +507,110 @@ const broadcastOnlinePlayers = () => {
     const players = buildOnlinePlayersList();
     io.emit('online_players_update', players);
     io.emit('online_count_update', { count: players.length, sockets: io.sockets.sockets.size });
+};
+
+// Cancel a pending stake room & automatically refund any player who already deposited on-chain
+const cancelPendingStakeRoom = async (roomId, reasonText) => {
+    const room = pendingStakeRooms[roomId];
+    if (!room) return;
+    if (room.timeout) clearTimeout(room.timeout);
+    delete pendingStakeRooms[roomId];
+
+    const playerEntries = Object.entries(room.players);
+    for (const [sid, p] of playerEntries) {
+        if (p.paid && p.wallet) {
+            io.to(sid).emit('stake_cancelled', {
+                roomId,
+                reason: `${reasonText} Refunding your ${room.stakeSkr} SKR...`,
+                refunding: true
+            });
+            const refund = await sendEscrowSkr(p.wallet, room.stakeSkr, 'refund');
+            io.to(sid).emit('stake_refund_result', {
+                roomId,
+                amountSkr: room.stakeSkr,
+                success: refund.success,
+                signature: refund.signature || null,
+                error: refund.error || null
+            });
+        } else {
+            io.to(sid).emit('stake_cancelled', {
+                roomId,
+                reason: reasonText,
+                refunding: false
+            });
+        }
+    }
+};
+
+// Settle a completed staked 1v1 match: pay winner 95% of total pot (5% platform fee retained in escrow)
+const settleStakedMatch = async (game, winnerSocketId, reason = 'win') => {
+    if (!game || !game.stakeSkr || game.stakeSkr <= 0) return;
+    if (game.payoutProcessed) return;
+    game.payoutProcessed = true;
+
+    const winnerData = game.playerData[winnerSocketId];
+    if (!winnerData || !winnerData.wallet || winnerData.wallet.startsWith('Guest')) return;
+
+    const totalPotSkr = roundSkr(game.stakeSkr * 2);
+    const feeSkr = roundSkr(totalPotSkr * PLATFORM_FEE_RATE);
+    const payoutSkr = roundSkr(totalPotSkr - feeSkr);
+    const winnerWallet = winnerData.wallet;
+    const winnerName = winnerData.name || formatShortWallet(winnerWallet);
+
+    console.log(`[ESCROW-SETTLE] room=${game.id} reason=${reason} winner=${winnerName} (${winnerWallet}) pot=${totalPotSkr} fee5%=${feeSkr} payout=${payoutSkr} SKR`);
+
+    // Notify both players immediately that payout is in progress
+    io.to(game.id).emit('stake_payout_processing', {
+        roomId: game.id,
+        winnerWallet,
+        winnerName,
+        stakeSkr: game.stakeSkr,
+        totalPotSkr,
+        feeSkr,
+        payoutSkr
+    });
+
+    const result = await sendEscrowSkr(winnerWallet, payoutSkr, 'winner_payout');
+
+    if (dbType === 'mongo' && StakeMatch) {
+        try {
+            await StakeMatch.updateOne(
+                { roomId: game.id },
+                {
+                    $set: {
+                        status: result.success ? 'paid' : 'payout_failed',
+                        winnerWallet,
+                        winnerName,
+                        payoutSig: result.signature || null,
+                        payoutError: result.error || null,
+                        settleReason: reason,
+                        updatedAt: new Date()
+                    }
+                }
+            );
+        } catch (dbErr) {
+            console.error('[ESCROW-SETTLE] DB update error:', dbErr.message);
+        }
+    }
+
+    const payload = {
+        roomId: game.id,
+        winnerWallet,
+        winnerName,
+        stakeSkr: game.stakeSkr,
+        totalPotSkr,
+        feeSkr,
+        payoutSkr,
+        success: result.success,
+        signature: result.signature || null,
+        error: result.error || null
+    };
+    io.to(game.id).emit('stake_payout_result', payload);
+    // Also emit directly to winner's current active socket in case of reconnect
+    const liveWinnerSid = onlineWallets.get(winnerWallet);
+    if (liveWinnerSid) {
+        io.to(liveWinnerSid).emit('stake_payout_result', payload);
+    }
 };
 
 // Helper to clear lobby for a specific socket OR wallet
@@ -619,6 +960,7 @@ io.on('connection', (socket) => {
                             stats: { wins: updatedW.wins, losses: updatedW.losses, xp: updatedW.xp, level: updatedW.level }
                         });
                     }
+                    await settleStakedMatch(game, winnerSocketId, 'resign');
                 }
                 delete games[roomId];
                 broadcastOnlinePlayers();
@@ -677,6 +1019,7 @@ io.on('connection', (socket) => {
                         });
                     }
                 }
+                await settleStakedMatch(game, winnerSocketId, 'win');
             }
             delete games[roomId];
             broadcastOnlinePlayers();
@@ -751,16 +1094,28 @@ io.on('connection', (socket) => {
         }
     });
 
-    // 7.5 INVITE LOGIC
+    // 7.5 INVITE LOGIC (FREE or SKR STAKE WITH ESCROW)
     socket.on('invite_player', async ({ targetWallet, stake }) => {
-        if (!socket.wallet) {
+        if (!socket.wallet || socket.wallet.startsWith('Guest')) {
             console.error(`[INVITE] Blocked: Socket ${socket.id} tried to invite without a registered wallet.`);
-            socket.emit('invite_result', { response: 'error', message: 'You must be logged in to challenge.' });
+            socket.emit('invite_result', { response: 'error', message: 'Connect your Solana wallet to challenge.' });
             return;
         }
         if (targetWallet === socket.wallet) {
             socket.emit('invite_result', { response: 'error', message: 'Cannot challenge yourself.' });
             return;
+        }
+
+        const numericStake = Number(stake) > 0 ? roundSkr(Number(stake)) : 0;
+        if (numericStake > 0) {
+            if (!escrowKeyPair) {
+                socket.emit('invite_result', { response: 'error', message: 'SKR Escrow is not configured on the server yet.' });
+                return;
+            }
+            if (numericStake > 100000) {
+                socket.emit('invite_result', { response: 'error', message: 'Stake amount exceeds maximum limit.' });
+                return;
+            }
         }
 
         const targetSocketId = onlineWallets.get(targetWallet);
@@ -772,67 +1127,156 @@ io.on('connection', (socket) => {
                 return;
             }
 
-            const isGuestSender = socket.wallet.startsWith('Guest');
-            const requesterProfile = isGuestSender
-                ? { name: onlineUsersMap.get(socket.id)?.name || socket.wallet, avatar: null, level: 1, wins: 0, losses: 0, xp: 0 }
-                : await getUser(socket.wallet).catch(() => ({}));
-            console.log(`[INVITE] ${socket.wallet} -> ${targetWallet} (${targetSocketId})`);
+            const requesterProfile = await getUser(socket.wallet).catch(() => ({}));
+            const inviteKey = `${socket.wallet}->${targetWallet}`;
+            pendingInvites.set(inviteKey, { stakeSkr: numericStake, createdAt: Date.now() });
+            console.log(`[INVITE] ${socket.wallet} -> ${targetWallet} (${targetSocketId}) | stake=${numericStake} SKR`);
 
             socket.to(targetSocketId).emit('receive_invite', {
                 fromWallet: socket.wallet,
                 fromName: requesterProfile.name || formatShortWallet(socket.wallet),
-                avatar: requesterProfile.avatar || null,
+                avatar: (requesterProfile.avatar && requesterProfile.avatar.length <= 60000) ? requesterProfile.avatar : null,
                 level: requesterProfile.level || 1,
                 stats: {
                     wins: requesterProfile.wins || 0,
                     losses: requesterProfile.losses || 0,
                     xp: requesterProfile.xp || 0
                 },
-                stake: stake || 0
+                stake: numericStake,
+                feePercent: Math.round(PLATFORM_FEE_RATE * 100),
+                winnerPayoutSkr: numericStake > 0 ? roundSkr(numericStake * 2 * (1 - PLATFORM_FEE_RATE)) : 0
             });
         } else {
             console.log(`[INVITE] Failed: Target ${targetWallet} not found in onlineWallets.`);
             socket.emit('invite_result', { response: 'error', message: 'Player is currently offline.' });
         }
-        // Also clear any lobby the requester might have open while they invite someone
         clearLobby(socket.id, socket.wallet);
     });
 
     socket.on('cancel_invite', ({ targetWallet }) => {
         if (!socket.wallet || !targetWallet) return;
+        pendingInvites.delete(`${socket.wallet}->${targetWallet}`);
         const targetSocketId = onlineWallets.get(targetWallet);
         if (targetSocketId) {
             socket.to(targetSocketId).emit('invite_cancelled', { fromWallet: socket.wallet });
         }
     });
 
-    socket.on('invite_response', async ({ fromWallet, response, myUserData, fromUserData }) => {
-        if (!socket.wallet) return; // Guard against unregistered sockets
+    socket.on('invite_response', async ({ fromWallet, response }) => {
+        if (!socket.wallet) return;
+        const inviteKey = `${fromWallet}->${socket.wallet}`;
+        const savedInvite = pendingInvites.get(inviteKey);
+        pendingInvites.delete(inviteKey);
+        const stakeSkr = savedInvite ? Number(savedInvite.stakeSkr || 0) : 0;
+
         const requesterSocketId = onlineWallets.get(fromWallet);
         const requesterSocket = io.sockets.sockets.get(requesterSocketId);
 
         if (requesterSocket && response === 'accept') {
-            console.log(`[INVITE-ACCEPTED] ${socket.wallet} accepted invite from ${fromWallet}. Starting game...`);
+            console.log(`[INVITE-ACCEPTED] ${socket.wallet} accepted invite from ${fromWallet} | stake=${stakeSkr} SKR`);
 
-            // Fetch absolute latest data from DB (or Guest presence)
-            const profileA = fromWallet.startsWith('Guest')
-                ? { name: onlineUsersMap.get(requesterSocketId)?.name || fromWallet, avatar: null, level: 1, wins: 0, losses: 0, xp: 0 }
-                : await getUser(fromWallet);
-            const profileB = socket.wallet.startsWith('Guest')
-                ? { name: onlineUsersMap.get(socket.id)?.name || socket.wallet, avatar: null, level: 1, wins: 0, losses: 0, xp: 0 }
-                : await getUser(socket.wallet);
+            const profileA = await getUser(fromWallet); // Requester (White)
+            const profileB = await getUser(socket.wallet); // Accepter (Red)
+            const nameA = profileA.name || formatShortWallet(fromWallet);
+            const nameB = profileB.name || formatShortWallet(socket.wallet);
 
-            const gameRoomId = `invite_${fromWallet}_${socket.id}_${Date.now()}`;
+            const gameRoomId = `invite_${fromWallet.slice(0, 6)}_${socket.id}_${Date.now()}`;
+            clearLobby(requesterSocketId, fromWallet);
+            clearLobby(socket.id, socket.wallet);
+
+            // CASE A: STAKED SKR MATCH — REQUIRE ON-CHAIN ESCROW DEPOSIT FROM BOTH PLAYERS
+            if (stakeSkr > 0) {
+                if (!escrowKeyPair) {
+                    const errPayload = { response: 'error', message: 'Escrow wallet not configured.' };
+                    io.to(requesterSocketId).emit('invite_result', errPayload);
+                    socket.emit('invite_result', errPayload);
+                    return;
+                }
+
+                const totalPotSkr = roundSkr(stakeSkr * 2);
+                const feeSkr = roundSkr(totalPotSkr * PLATFORM_FEE_RATE);
+                const payoutSkr = roundSkr(totalPotSkr - feeSkr);
+                const escrowWallet = escrowKeyPair.publicKey.toBase58();
+
+                const timeout = setTimeout(() => {
+                    cancelPendingStakeRoom(gameRoomId, 'Stake deposit timed out (90s).');
+                }, 90000);
+
+                pendingStakeRooms[gameRoomId] = {
+                    roomId: gameRoomId,
+                    stakeSkr,
+                    totalPotSkr,
+                    feeSkr,
+                    payoutSkr,
+                    escrowWallet,
+                    createdAt: Date.now(),
+                    timeout,
+                    players: {
+                        [requesterSocketId]: {
+                            wallet: fromWallet,
+                            name: nameA,
+                            avatar: (profileA.avatar && profileA.avatar.length <= 60000) ? profileA.avatar : null,
+                            level: profileA.level || 1,
+                            stats: { wins: profileA.wins || 0, losses: profileA.losses || 0, xp: profileA.xp || 0 },
+                            color: 'white',
+                            paid: false,
+                            txSig: null
+                        },
+                        [socket.id]: {
+                            wallet: socket.wallet,
+                            name: nameB,
+                            avatar: (profileB.avatar && profileB.avatar.length <= 60000) ? profileB.avatar : null,
+                            level: profileB.level || 1,
+                            stats: { wins: profileB.wins || 0, losses: profileB.losses || 0, xp: profileB.xp || 0 },
+                            color: 'red',
+                            paid: false,
+                            txSig: null
+                        }
+                    }
+                };
+
+                io.to(requesterSocketId).emit('stake_deposit_required', {
+                    roomId: gameRoomId,
+                    stakeSkr,
+                    totalPotSkr,
+                    feePercent: Math.round(PLATFORM_FEE_RATE * 100),
+                    feeSkr,
+                    winnerPayoutSkr: payoutSkr,
+                    escrowWallet,
+                    opponentWallet: socket.wallet,
+                    opponentName: nameB,
+                    paidWallets: [],
+                    timeoutSec: 90
+                });
+
+                socket.emit('stake_deposit_required', {
+                    roomId: gameRoomId,
+                    stakeSkr,
+                    totalPotSkr,
+                    feePercent: Math.round(PLATFORM_FEE_RATE * 100),
+                    feeSkr,
+                    winnerPayoutSkr: payoutSkr,
+                    escrowWallet,
+                    opponentWallet: fromWallet,
+                    opponentName: nameA,
+                    paidWallets: [],
+                    timeoutSec: 90
+                });
+                return;
+            }
+
+            // CASE B: FREE 1v1 MATCH — START IMMEDIATELY
             socket.join(gameRoomId);
             requesterSocket.join(gameRoomId);
 
             games[gameRoomId] = {
                 id: gameRoomId,
+                stakeSkr: 0,
                 players: [requesterSocketId, socket.id],
                 playerData: {
                     [requesterSocketId]: {
                         wallet: fromWallet,
-                        name: profileA.name || formatShortWallet(fromWallet),
+                        name: nameA,
                         avatar: profileA.avatar || null,
                         level: profileA.level || 1,
                         stats: { wins: profileA.wins || 0, losses: profileA.losses || 0, xp: profileA.xp || 0 },
@@ -840,7 +1284,7 @@ io.on('connection', (socket) => {
                     },
                     [socket.id]: {
                         wallet: socket.wallet,
-                        name: profileB.name || formatShortWallet(socket.wallet),
+                        name: nameB,
                         avatar: profileB.avatar || null,
                         level: profileB.level || 1,
                         stats: { wins: profileB.wins || 0, losses: profileB.losses || 0, xp: profileB.xp || 0 },
@@ -849,19 +1293,19 @@ io.on('connection', (socket) => {
                 }
             };
 
-            // Cleanup lobbies for both
-            clearLobby(requesterSocketId, fromWallet);
-            clearLobby(socket.id, socket.wallet);
-
             io.to(requesterSocketId).emit('match_found', {
                 roomId: gameRoomId,
                 players: games[gameRoomId].playerData,
-                yourColor: 'white'
+                yourColor: 'white',
+                stakeSkr: 0,
+                winnerPayoutSkr: 0
             });
             socket.emit('match_found', {
                 roomId: gameRoomId,
                 players: games[gameRoomId].playerData,
-                yourColor: 'red'
+                yourColor: 'red',
+                stakeSkr: 0,
+                winnerPayoutSkr: 0
             });
             broadcastOnlinePlayers();
 
@@ -879,6 +1323,139 @@ io.on('connection', (socket) => {
                 response
             });
         }
+    });
+
+    // 7.6 ESCROW STAKE DEPOSIT SUBMISSION & ON-CHAIN VERIFICATION
+    socket.on('submit_stake_tx', async ({ roomId, signature }) => {
+        const room = pendingStakeRooms[roomId];
+        if (!room) {
+            socket.emit('stake_error', { roomId, message: 'Match deposit session expired or cancelled.' });
+            return;
+        }
+        const player = room.players[socket.id];
+        if (!player) {
+            socket.emit('stake_error', { roomId, message: 'You are not a participant in this match.' });
+            return;
+        }
+        if (player.paid) return;
+
+        socket.emit('stake_verifying', { roomId, signature });
+        const check = await verifySkrDeposit(signature, player.wallet, room.stakeSkr);
+
+        // Re-check room still active (could have timed out/cancelled while verifying!)
+        if (!pendingStakeRooms[roomId]) {
+            if (check.verified) {
+                console.log(`[ESCROW] Deposit verified AFTER room ${roomId} cancelled — refunding ${room.stakeSkr} SKR to ${player.wallet}`);
+                const ref = await sendEscrowSkr(player.wallet, room.stakeSkr, 'late_refund');
+                socket.emit('stake_refund_result', {
+                    roomId,
+                    amountSkr: room.stakeSkr,
+                    success: ref.success,
+                    signature: ref.signature || null,
+                    error: ref.error || null
+                });
+            }
+            return;
+        }
+
+        if (!check.verified) {
+            socket.emit('stake_error', { roomId, message: check.reason || 'On-chain deposit verification failed.' });
+            return;
+        }
+
+        player.paid = true;
+        player.txSig = signature;
+
+        const entries = Object.entries(room.players);
+        const paidWallets = entries.filter(([, p]) => p.paid).map(([, p]) => p.wallet);
+        const bothPaid = entries.every(([, p]) => p.paid);
+
+        for (const [sid] of entries) {
+            io.to(sid).emit('stake_status_update', { roomId, paidWallets, bothPaid });
+        }
+
+        if (bothPaid) {
+            if (room.timeout) clearTimeout(room.timeout);
+            delete pendingStakeRooms[roomId];
+
+            const [whiteEntry, redEntry] = entries[0][1].color === 'white'
+                ? [entries[0], entries[1]]
+                : [entries[1], entries[0]];
+            const [whiteSid, whiteData] = whiteEntry;
+            const [redSid, redData] = redEntry;
+
+            const whiteSock = io.sockets.sockets.get(whiteSid);
+            const redSock = io.sockets.sockets.get(redSid);
+            if (whiteSock) whiteSock.join(roomId);
+            if (redSock) redSock.join(roomId);
+
+            games[roomId] = {
+                id: roomId,
+                stakeSkr: room.stakeSkr,
+                totalPotSkr: room.totalPotSkr,
+                feeSkr: room.feeSkr,
+                payoutSkr: room.payoutSkr,
+                payoutProcessed: false,
+                players: [whiteSid, redSid],
+                playerData: {
+                    [whiteSid]: whiteData,
+                    [redSid]: redData
+                }
+            };
+
+            if (dbType === 'mongo' && StakeMatch) {
+                try {
+                    await StakeMatch.create({
+                        roomId,
+                        stakeSkr: room.stakeSkr,
+                        totalPotSkr: room.totalPotSkr,
+                        feeSkr: room.feeSkr,
+                        payoutSkr: room.payoutSkr,
+                        whiteWallet: whiteData.wallet,
+                        whiteName: whiteData.name,
+                        whiteDepositSig: whiteData.txSig,
+                        redWallet: redData.wallet,
+                        redName: redData.name,
+                        redDepositSig: redData.txSig,
+                        status: 'playing'
+                    });
+                } catch (dbErr) {
+                    console.error('[ESCROW] StakeMatch save error:', dbErr.message);
+                }
+            }
+
+            io.to(whiteSid).emit('match_found', {
+                roomId,
+                players: games[roomId].playerData,
+                yourColor: 'white',
+                stakeSkr: room.stakeSkr,
+                totalPotSkr: room.totalPotSkr,
+                feeSkr: room.feeSkr,
+                winnerPayoutSkr: room.payoutSkr
+            });
+            io.to(redSid).emit('match_found', {
+                roomId,
+                players: games[roomId].playerData,
+                yourColor: 'red',
+                stakeSkr: room.stakeSkr,
+                totalPotSkr: room.totalPotSkr,
+                feeSkr: room.feeSkr,
+                winnerPayoutSkr: room.payoutSkr
+            });
+            broadcastOnlinePlayers();
+
+            setTimeout(() => {
+                io.to(whiteSid).emit('assign_color', 'white');
+                io.to(redSid).emit('assign_color', 'red');
+            }, 500);
+        }
+    });
+
+    socket.on('cancel_stake_deposit', ({ roomId }) => {
+        const room = pendingStakeRooms[roomId];
+        if (!room || !room.players[socket.id]) return;
+        const cancellerName = room.players[socket.id].name || 'Opponent';
+        cancelPendingStakeRoom(roomId, `${cancellerName} cancelled the stake deposit.`);
     });
 
     // 8. SINGLE PLAYER STATS
@@ -916,6 +1493,14 @@ io.on('connection', (socket) => {
 
         clearLobby(socket.id, socket.wallet);
 
+        // Cancel & refund any pending stake deposit room if a player disconnects before match starts
+        for (const [pRoomId, pRoom] of Object.entries(pendingStakeRooms)) {
+            if (pRoom.players && pRoom.players[socket.id]) {
+                const name = pRoom.players[socket.id].name || 'Opponent';
+                cancelPendingStakeRoom(pRoomId, `${name} disconnected before paying stake.`);
+            }
+        }
+
         for (const [roomId, game] of Object.entries(games)) {
             if (game.players.includes(socket.id)) {
                 // ... (handling disconnect within game)
@@ -940,6 +1525,7 @@ io.on('connection', (socket) => {
                                     if (wData && wData.wallet && !wData.wallet.startsWith('Guest')) {
                                         await updateStats(wData.wallet, 'win');
                                     }
+                                    await settleStakedMatch(game, winnerSocketId, 'disconnect_forfeit');
                                 }
                                 // Update Loser (The one who disconnected)
                                 if (wallet && !wallet.startsWith('Guest')) {
