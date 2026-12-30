@@ -201,6 +201,7 @@ app.get('/online-players', (req, res) => {
 
 const server = http.createServer(app);
 const io = new Server(server, {
+    maxHttpBufferSize: 5e6,
     cors: {
         origin: "*",
         methods: ["GET", "POST"]
@@ -248,7 +249,7 @@ const buildOnlinePlayersList = () => {
         byWallet.set(info.wallet, {
             wallet: info.wallet,
             name: info.name || formatShortWallet(info.wallet),
-            avatar: info.avatar || null,
+            avatar: (info.avatar && typeof info.avatar === 'string' && info.avatar.length <= 60000) ? info.avatar : null,
             level: info.level || 1,
             wins: info.wins || 0,
             losses: info.losses || 0,
