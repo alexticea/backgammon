@@ -1340,6 +1340,7 @@ io.on('connection', (socket) => {
 
             games[roomId] = {
                 id: roomId,
+                startedAt: Date.now(),
                 players: [opponent.socketId, socket.id],
                 playerData: {
                     [opponent.socketId]: { ...opponent.userData, color: 'white' },
@@ -1425,6 +1426,7 @@ io.on('connection', (socket) => {
 
             games[gameRoomId] = {
                 id: gameRoomId,
+                startedAt: Date.now(),
                 players: [hostSocketId, socket.id],
                 playerData: {
                     [hostSocketId]: { ...hostData, color: 'white' },
@@ -1452,40 +1454,69 @@ io.on('connection', (socket) => {
     });
 
     // 2. GAME EVENTS
+    const RESIGN_MIN_DURATION_MS = 3 * 60 * 1000; // 3 minutes threshold for winner XP on resign
+
     socket.on('game_event', async ({ roomId, type, payload }) => {
-        socket.to(roomId).emit('game_update', { type, payload });
-
-        if (type === 'resign') {
-            const game = games[roomId];
-            if (game) {
-                const loserSocketId = socket.id;
-                const winnerSocketId = game.players.find(pid => pid !== loserSocketId);
-
-                if (game.playerData[loserSocketId] && game.playerData[winnerSocketId]) {
-                    const lWallet = game.playerData[loserSocketId].wallet;
-                    const wWallet = game.playerData[winnerSocketId].wallet;
-
-                    // On resign in Multiplayer (Free or Stake), NEITHER player gets XP or win/loss stats
-                    if (lWallet && !lWallet.startsWith('Guest')) {
-                        const unchangedL = await getUser(lWallet);
-                        emitProfileUpdate(loserSocketId, unchangedL, null);
-                    }
-                    if (wWallet && !wWallet.startsWith('Guest')) {
-                        const unchangedW = await getUser(wWallet);
-                        emitProfileUpdate(winnerSocketId, unchangedW, null);
-                    }
-                    await recordMultiplayerMatch({
-                        game,
-                        winnerData: game.playerData[winnerSocketId],
-                        loserData: game.playerData[loserSocketId],
-                        reason: 'resign'
-                    });
-                    await settleStakedMatch(game, winnerSocketId, 'resign');
-                }
-                delete games[roomId];
-                broadcastOnlinePlayers();
-            }
+        if (type !== 'resign') {
+            socket.to(roomId).emit('game_update', { type, payload });
+            return;
         }
+
+        const game = games[roomId];
+        if (!game) {
+            socket.to(roomId).emit('game_update', { type, payload });
+            return;
+        }
+
+        const elapsedMs = game.startedAt ? (Date.now() - game.startedAt) : 0;
+        const winnerGetsXp = elapsedMs >= RESIGN_MIN_DURATION_MS;
+        const resignReason = winnerGetsXp ? 'resign_after_3m' : 'resign_early';
+
+        socket.to(roomId).emit('game_update', {
+            type,
+            payload: {
+                ...(payload || {}),
+                elapsedSec: Math.floor(elapsedMs / 1000),
+                winnerXpAwarded: winnerGetsXp
+            }
+        });
+
+        const loserSocketId = socket.id;
+        const winnerSocketId = game.players.find(pid => pid !== loserSocketId);
+
+        if (game.playerData[loserSocketId] && game.playerData[winnerSocketId]) {
+            const lWallet = game.playerData[loserSocketId].wallet;
+            const wWallet = game.playerData[winnerSocketId].wallet;
+            const multiMode = Number(game.stakeSkr || 0) > 0 ? 'multi_stake' : 'multi_free';
+
+            // Resigning player NEVER gets XP or a loss
+            if (lWallet && !lWallet.startsWith('Guest')) {
+                const unchangedL = await getUser(lWallet);
+                emitProfileUpdate(loserSocketId, unchangedL, null);
+            }
+
+            // Winner gets Win + XP ONLY if match lasted >= 3 minutes
+            if (wWallet && !wWallet.startsWith('Guest')) {
+                if (winnerGetsXp) {
+                    const wRes = await updateStats(wWallet, 'win', multiMode);
+                    const updatedW = await getUser(wWallet);
+                    emitProfileUpdate(winnerSocketId, updatedW, wRes);
+                } else {
+                    const unchangedW = await getUser(wWallet);
+                    emitProfileUpdate(winnerSocketId, unchangedW, null);
+                }
+            }
+
+            await recordMultiplayerMatch({
+                game,
+                winnerData: game.playerData[winnerSocketId],
+                loserData: game.playerData[loserSocketId],
+                reason: resignReason
+            });
+            await settleStakedMatch(game, winnerSocketId, resignReason);
+        }
+        delete games[roomId];
+        broadcastOnlinePlayers();
     });
 
     // 3. SYNC
@@ -1788,6 +1819,7 @@ io.on('connection', (socket) => {
 
             games[gameRoomId] = {
                 id: gameRoomId,
+                startedAt: Date.now(),
                 stakeSkr: 0,
                 players: [requesterSocketId, socket.id],
                 playerData: {
@@ -1908,6 +1940,7 @@ io.on('connection', (socket) => {
 
             games[roomId] = {
                 id: roomId,
+                startedAt: Date.now(),
                 stakeSkr: room.stakeSkr,
                 totalPotSkr: room.totalPotSkr,
                 feeSkr: room.feeSkr,
