@@ -510,8 +510,8 @@ const recordMultiplayerMatch = async ({ game, winnerData, loserData, reason = 'w
 const LEVEL_UP_SKR_REWARD = 30; // +30 SKR Points per level up (1 SKR Point = 1 SKR)
 const XP_RULES = {
     single: { win: 10, loss: 5 },
-    multi_free: { win: 20, loss: 10 },
-    multi_stake: { win: 30, loss: 15 }
+    multi_free: { win: 20, loss: 5 },
+    multi_stake: { win: 30, loss: 5 }
 };
 
 const resolveXpGain = (result, mode = 'multi_free') => {
@@ -1464,17 +1464,15 @@ io.on('connection', (socket) => {
                 if (game.playerData[loserSocketId] && game.playerData[winnerSocketId]) {
                     const lWallet = game.playerData[loserSocketId].wallet;
                     const wWallet = game.playerData[winnerSocketId].wallet;
-                    const multiMode = Number(game.stakeSkr || 0) > 0 ? 'multi_stake' : 'multi_free';
 
-                    // Resigning player gets NO loss and NO XP
+                    // On resign in Multiplayer (Free or Stake), NEITHER player gets XP or win/loss stats
                     if (lWallet && !lWallet.startsWith('Guest')) {
                         const unchangedL = await getUser(lWallet);
                         emitProfileUpdate(loserSocketId, unchangedL, null);
                     }
                     if (wWallet && !wWallet.startsWith('Guest')) {
-                        const wRes = await updateStats(wWallet, 'win', multiMode);
-                        const updatedW = await getUser(wWallet);
-                        emitProfileUpdate(winnerSocketId, updatedW, wRes);
+                        const unchangedW = await getUser(wWallet);
+                        emitProfileUpdate(winnerSocketId, unchangedW, null);
                     }
                     await recordMultiplayerMatch({
                         game,
