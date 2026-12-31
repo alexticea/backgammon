@@ -351,7 +351,10 @@ if (process.env.MONGO_URI) {
     mongoose.connect(process.env.MONGO_URI, {
         serverSelectionTimeoutMS: 5000 // Fail fast if network is blocked
     })
-        .then(() => console.log('[SERVER] Connected to MongoDB'))
+        .then(() => {
+            console.log('[SERVER] Connected to MongoDB');
+            migrateRetroactiveSkrPoints().catch(err => console.error('[MIGRATION] Retro SKR Points error:', err.message));
+        })
         .catch(err => {
             console.error('[SERVER] MongoDB Connection Error:', err.message);
             console.error('[SERVER] CHECK: 1. Network Access in Atlas (0.0.0.0/0)');
@@ -371,7 +374,8 @@ if (process.env.MONGO_URI) {
         xp: { type: Number, default: 0 },
         level: { type: Number, default: 1 },
         skrPoints: { type: Number, default: 0 },
-        totalClaimedSkrPoints: { type: Number, default: 0 }
+        totalClaimedSkrPoints: { type: Number, default: 0 },
+        retroSkrPointsGranted: { type: Boolean, default: false }
     });
     User = mongoose.model('User', userSchema);
 
@@ -434,22 +438,93 @@ if (process.env.MONGO_URI) {
 
 // --- DB HELPERS (ASYNC) ---
 
+const hasVerifiedSkrDomain = (name) => typeof name === 'string' && name.trim().toLowerCase().endsWith('.skr');
+
+const migrateRetroactiveSkrPoints = async () => {
+    if (dbType !== 'mongo' || !User) return;
+    const pendingUsers = await User.find({ retroSkrPointsGranted: { $ne: true } });
+    let migratedCount = 0;
+    let totalPointsGranted = 0;
+    for (const u of pendingUsers) {
+        const effectiveLevel = Math.max(u.level || 1, Math.floor((u.xp || 0) / 100) + 1);
+        const expectedRetro = Math.max(0, (effectiveLevel - 1) * LEVEL_UP_SKR_REWARD);
+        const alreadyAccounted = (u.skrPoints || 0) + (u.totalClaimedSkrPoints || 0);
+        const delta = Math.max(0, expectedRetro - alreadyAccounted);
+        u.level = effectiveLevel;
+        if (delta > 0) {
+            u.skrPoints = (u.skrPoints || 0) + delta;
+            totalPointsGranted += delta;
+        }
+        u.retroSkrPointsGranted = true;
+        await u.save();
+        migratedCount++;
+    }
+    if (migratedCount > 0) {
+        console.log(`[MIGRATION] Retroactively allocated ${totalPointsGranted} SKR Points across ${migratedCount} existing users.`);
+    }
+};
+
 const getUser = async (wallet) => {
     if (dbType === 'mongo') {
         let user = await User.findOne({ wallet });
         if (!user) {
             console.log(`[SERVER-MONGO] Creating new user for ${wallet}`);
-            user = new User({ wallet, wins: 0, losses: 0, xp: 0, level: 1, skrPoints: 0, totalClaimedSkrPoints: 0, name: '', avatar: null });
+            user = new User({
+                wallet,
+                wins: 0,
+                losses: 0,
+                xp: 0,
+                level: 1,
+                skrPoints: 0,
+                totalClaimedSkrPoints: 0,
+                retroSkrPointsGranted: true,
+                name: '',
+                avatar: null
+            });
+            await user.save();
+        } else if (user.retroSkrPointsGranted !== true) {
+            const effectiveLevel = Math.max(user.level || 1, Math.floor((user.xp || 0) / 100) + 1);
+            const expectedRetro = Math.max(0, (effectiveLevel - 1) * LEVEL_UP_SKR_REWARD);
+            const alreadyAccounted = (user.skrPoints || 0) + (user.totalClaimedSkrPoints || 0);
+            const delta = Math.max(0, expectedRetro - alreadyAccounted);
+            user.level = effectiveLevel;
+            if (delta > 0) user.skrPoints = (user.skrPoints || 0) + delta;
+            user.retroSkrPointsGranted = true;
             await user.save();
         }
         return user.toObject(); // Return plain object
     } else {
-        const user = db.get('users').find({ wallet }).value();
+        const rec = db.get('users').find({ wallet });
+        const user = rec.value();
         if (!user) {
             console.log(`[SERVER-LOWDB] Creating new user for ${wallet}`);
-            const newUser = { wallet, wins: 0, losses: 0, xp: 0, level: 1, skrPoints: 0, totalClaimedSkrPoints: 0, name: '', avatar: null };
+            const newUser = {
+                wallet,
+                wins: 0,
+                losses: 0,
+                xp: 0,
+                level: 1,
+                skrPoints: 0,
+                totalClaimedSkrPoints: 0,
+                retroSkrPointsGranted: true,
+                name: '',
+                avatar: null
+            };
             db.get('users').push(newUser).write();
             return newUser;
+        }
+        if (user.retroSkrPointsGranted !== true) {
+            const effectiveLevel = Math.max(user.level || 1, Math.floor((user.xp || 0) / 100) + 1);
+            const expectedRetro = Math.max(0, (effectiveLevel - 1) * LEVEL_UP_SKR_REWARD);
+            const alreadyAccounted = (user.skrPoints || 0) + (user.totalClaimedSkrPoints || 0);
+            const delta = Math.max(0, expectedRetro - alreadyAccounted);
+            const updates = {
+                level: effectiveLevel,
+                skrPoints: (user.skrPoints || 0) + delta,
+                retroSkrPointsGranted: true
+            };
+            rec.assign(updates).write();
+            return { ...user, ...updates };
         }
         return user;
     }
@@ -709,6 +784,15 @@ app.post('/api/claim-skr-points', async (req, res) => {
     let userName = '';
 
     try {
+        // Ensure retroactive SKR points are synced and verify .skr domain requirement in DB
+        const dbUser = await getUser(wallet);
+        if (!hasVerifiedSkrDomain(dbUser?.name)) {
+            return res.status(403).json({
+                error: 'Pentru a face CLAIM trebuie să te loghezi cu domeniul tău nume.skr!',
+                requiresSkrDomain: true
+            });
+        }
+
         if (dbType === 'mongo') {
             const before = await User.findOneAndUpdate(
                 { wallet, skrPoints: { $gt: 0 } },
