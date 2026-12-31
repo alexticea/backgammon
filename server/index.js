@@ -1024,7 +1024,7 @@ app.get('/api/admin/overview', async (req, res) => {
                 totalUsers: users.length,
                 skrDomainUsers,
                 walletOnlyUsers,
-                onlineNow: getOnlinePlayersList().length,
+                onlineNow: buildOnlinePlayersList().length,
                 totalUnclaimedSkrPoints,
                 claimableNowSkrPoints,
                 lockedNoSkrPoints,
