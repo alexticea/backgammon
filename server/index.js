@@ -204,7 +204,7 @@ app.get('/.well-known/assetlinks.json', (req, res) => {
                 namespace: 'android_app',
                 package_name: 'com.backgammon.solana',
                 sha256_cert_fingerprints: [
-                    'FA:C6:17:45:DC:09:03:78:6F:B9:ED:E6:2A:96:2B:39:9F:73:48:F0:BB:6F:89:9B:83:32:66:75:91:03:3B:9C'
+                    'EE:38:BF:83:0D:FE:92:C0:DD:A7:BD:4C:2C:70:7F:23:31:78:36:25:C0:89:EF:4B:A8:D8:FA:25:32:4F:5F:B7'
                 ]
             }
         }
