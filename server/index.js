@@ -46,6 +46,11 @@ app.get('/copyright', (req, res) => {
     res.sendFile(path.join(__dirname, 'copyright.html'));
 });
 
+app.get('/admin', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.sendFile(path.join(__dirname, 'admin.html'));
+});
+
 app.get('/health', (req, res) => {
     res.json({
         status: 'ok',
@@ -864,6 +869,176 @@ app.post('/api/claim-skr-points', async (req, res) => {
         return res.status(500).json({ error: err.message || 'Claim failed.' });
     } finally {
         claimingWallets.delete(wallet);
+    }
+});
+
+// --- ADMIN DASHBOARD API (USERS, XP, LEVEL, SKR POINTS, CLAIMS, LIVE ESCROW BALANCE) ---
+const DEFAULT_ESCROW_ADDRESS = '5sfuZoUmC9wB6mHqfwznR1XzdWGmJTKRjoBbZ5Aa2VUm';
+
+app.get('/api/admin/overview', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const requiredKey = (process.env.ADMIN_KEY || '').trim();
+    if (requiredKey) {
+        const provided = String(req.headers['x-admin-key'] || req.query.key || '').trim();
+        if (provided !== requiredKey) {
+            return res.status(401).json({ error: 'Unauthorized', requiresKey: true });
+        }
+    }
+
+    try {
+        // Ensure retroactive migration ran for any existing users
+        if (dbType === 'mongo' && User) {
+            await migrateRetroactiveSkrPoints().catch(() => { });
+        }
+
+        // 1) Fetch live on-chain Escrow SKR & SOL balance
+        const escrowWalletStr = escrowKeyPair ? escrowKeyPair.publicKey.toBase58() : DEFAULT_ESCROW_ADDRESS;
+        let escrowSkrBalance = null;
+        let escrowSolBalance = null;
+        let escrowBalanceError = null;
+        try {
+            const escrowPubkey = new PublicKey(escrowWalletStr);
+            const escrowAta = await getAssociatedTokenAddress(SKR_MINT, escrowPubkey);
+            const [solLamports, skrAccRes] = await Promise.allSettled([
+                connection.getBalance(escrowPubkey, 'confirmed'),
+                connection.getTokenAccountBalance(escrowAta, 'confirmed')
+            ]);
+            if (solLamports.status === 'fulfilled') {
+                escrowSolBalance = Number((solLamports.value / 1e9).toFixed(4));
+            }
+            if (skrAccRes.status === 'fulfilled' && skrAccRes.value?.value) {
+                const uiAmt = skrAccRes.value.value.uiAmount;
+                const uiStr = skrAccRes.value.value.uiAmountString;
+                escrowSkrBalance = Number.isFinite(uiAmt) ? uiAmt : parseFloat(uiStr || '0');
+            } else {
+                escrowSkrBalance = 0;
+            }
+        } catch (chainErr) {
+            escrowBalanceError = chainErr.message;
+        }
+
+        // 2) Load all non-Guest users + claim records
+        let rawUsers = [];
+        let recentClaims = [];
+        const claimsByWallet = new Map();
+
+        if (dbType === 'mongo' && User) {
+            rawUsers = await User.find({
+                wallet: { $exists: true, $ne: null, $not: /^Guest/ }
+            }).sort({ xp: -1, wins: -1 }).lean();
+
+            if (ClaimRecord) {
+                const allClaims = await ClaimRecord.find({}).sort({ createdAt: -1 }).lean();
+                recentClaims = allClaims.slice(0, 50).map(c => ({
+                    wallet: c.wallet,
+                    name: c.name || formatShortWallet(c.wallet),
+                    amountSkr: c.amountSkr || 0,
+                    signature: c.signature || '',
+                    createdAt: c.createdAt
+                }));
+                for (const c of allClaims) {
+                    const prev = claimsByWallet.get(c.wallet) || { count: 0, total: 0, lastAt: null, lastSig: null };
+                    prev.count += 1;
+                    prev.total += Number(c.amountSkr || 0);
+                    if (!prev.lastAt) {
+                        prev.lastAt = c.createdAt;
+                        prev.lastSig = c.signature || null;
+                    }
+                    claimsByWallet.set(c.wallet, prev);
+                }
+            }
+        } else {
+            rawUsers = (db.get('users').value() || []).filter(u => u.wallet && !u.wallet.startsWith('Guest'));
+            rawUsers.sort((a, b) => (b.xp || 0) - (a.xp || 0));
+        }
+
+        // 3) Build enriched user rows & totals
+        let skrDomainUsers = 0;
+        let walletOnlyUsers = 0;
+        let totalUnclaimedSkrPoints = 0;
+        let claimableNowSkrPoints = 0;
+        let lockedNoSkrPoints = 0;
+        let totalClaimedSkr = 0;
+        let usersWhoClaimed = 0;
+        let totalClaimsCount = 0;
+
+        const users = rawUsers.map(u => {
+            const name = u.name || '';
+            const hasSkr = hasVerifiedSkrDomain(name);
+            const xp = Number(u.xp || 0);
+            const level = Math.max(Number(u.level || 1), Math.floor(xp / 100) + 1);
+            const skrPoints = Number(u.skrPoints || 0);
+            const claimMeta = claimsByWallet.get(u.wallet) || { count: 0, total: 0, lastAt: null, lastSig: null };
+            const claimed = Math.max(Number(u.totalClaimedSkrPoints || 0), claimMeta.total);
+            const hasClaimed = claimed > 0 || claimMeta.count > 0;
+            const isOnline = onlineWallets.has(u.wallet);
+
+            if (hasSkr) skrDomainUsers++;
+            else walletOnlyUsers++;
+
+            totalUnclaimedSkrPoints += skrPoints;
+            if (hasSkr) claimableNowSkrPoints += skrPoints;
+            else lockedNoSkrPoints += skrPoints;
+
+            totalClaimedSkr += claimed;
+            if (hasClaimed) usersWhoClaimed++;
+            totalClaimsCount += claimMeta.count;
+
+            return {
+                wallet: u.wallet,
+                name: name || formatShortWallet(u.wallet),
+                hasSkrDomain: hasSkr,
+                level,
+                xp,
+                wins: Number(u.wins || 0),
+                losses: Number(u.losses || 0),
+                singleWins: Number(u.singleWins || 0),
+                singleLosses: Number(u.singleLosses || 0),
+                multiWins: Number(u.multiWins || 0),
+                multiLosses: Number(u.multiLosses || 0),
+                skrPoints,
+                totalClaimedSkrPoints: claimed,
+                hasClaimed,
+                claimsCount: claimMeta.count,
+                lastClaimAt: claimMeta.lastAt,
+                lastClaimSig: claimMeta.lastSig,
+                isOnline
+            };
+        });
+
+        const surplusVsClaimable = (escrowSkrBalance !== null) ? roundSkr(escrowSkrBalance - claimableNowSkrPoints) : null;
+        const surplusVsTotal = (escrowSkrBalance !== null) ? roundSkr(escrowSkrBalance - totalUnclaimedSkrPoints) : null;
+
+        res.json({
+            escrow: {
+                enabled: !!escrowKeyPair,
+                wallet: escrowWalletStr,
+                skrMint: SKR_MINT_STR,
+                skrBalance: escrowSkrBalance,
+                solBalance: escrowSolBalance,
+                surplusVsClaimable,
+                surplusVsTotal,
+                error: escrowBalanceError
+            },
+            summary: {
+                totalUsers: users.length,
+                skrDomainUsers,
+                walletOnlyUsers,
+                onlineNow: getOnlinePlayersList().length,
+                totalUnclaimedSkrPoints,
+                claimableNowSkrPoints,
+                lockedNoSkrPoints,
+                totalClaimedSkr,
+                usersWhoClaimed,
+                totalClaimsCount
+            },
+            users,
+            recentClaims,
+            updatedAt: Date.now()
+        });
+    } catch (err) {
+        console.error('[ADMIN] Overview error:', err);
+        res.status(500).json({ error: err.message || 'Failed to load admin overview.' });
     }
 });
 

@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<html lang="ro">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Play24 Backgammon — Admin Dashboard</title>
+    <meta name="robots" content="noindex, nofollow">
+    <link rel="icon" type="image/png" href="/favicon.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg: #120D0A;
+            --bg-deep: #0D0907;
+            --surface: #1F1713;
+            --surface-2: #281E18;
+            --border: rgba(232, 224, 213, 0.09);
+            --border-gold: rgba(212, 175, 55, 0.34);
+            --text: #F5EFE8;
+            --muted: #A1887F;
+            --gold: #FFD700;
+            --crimson: #D32F2F;
+            --green: #66BB6A;
+            --red: #EF5350;
+            --amber: #FFB74D;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'Outfit', -apple-system, BlinkMacSystemFont, sans-serif;
+            background:
+                radial-gradient(circle at 50% -10%, rgba(211, 47, 47, 0.14), transparent 45%),
+                linear-gradient(180deg, var(--bg) 0%, #17100C 60%, var(--bg-deep) 100%);
+            color: var(--text);
+            min-height: 100vh;
+            padding: 20px 16px 48px;
+        }
+
+        .wrap {
+            max-width: 1220px;
+            margin: 0 auto;
+        }
+
+        /* HEADER */
+        .topbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 14px;
+            padding-bottom: 18px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 20px;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .brand img {
+            width: 38px;
+            height: 38px;
+            border-radius: 10px;
+            border: 1px solid var(--border-gold);
+        }
+
+        .brand h1 {
+            font-size: 1.25rem;
+            font-weight: 900;
+            letter-spacing: 0.5px;
+        }
+
+        .brand .sub {
+            font-size: 0.78rem;
+            color: var(--muted);
+            font-weight: 600;
+        }
+
+        .top-actions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .btn {
+            background: var(--surface);
+            border: 1px solid var(--border-gold);
+            color: var(--text);
+            font-family: inherit;
+            font-size: 0.8rem;
+            font-weight: 700;
+            padding: 8px 14px;
+            border-radius: 10px;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            text-decoration: none;
+            transition: opacity 0.15s ease, transform 0.12s ease;
+        }
+
+        .btn:hover { opacity: 0.9; }
+        .btn:active { transform: scale(0.97); }
+
+        .btn-gold {
+            background: linear-gradient(135deg, #FFD700 0%, #D4AF37 100%);
+            color: #140E0B;
+            border-color: #FFF3B0;
+        }
+
+        .pill-live {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 12px;
+            border-radius: 999px;
+            background: rgba(102, 187, 106, 0.12);
+            border: 1px solid rgba(102, 187, 106, 0.35);
+            font-size: 0.75rem;
+            font-weight: 800;
+            color: var(--green);
+        }
+
+        .dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--green);
+            box-shadow: 0 0 8px var(--green);
+        }
+
+        /* KPI CARDS */
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
+            gap: 14px;
+            margin-bottom: 22px;
+        }
+
+        .kpi-card {
+            background: rgba(31, 23, 19, 0.92);
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            padding: 16px 18px;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+        }
+
+        .kpi-card.gold { border-color: rgba(255, 215, 0, 0.38); }
+        .kpi-card.green { border-color: rgba(102, 187, 106, 0.35); }
+
+        .kpi-label {
+            font-size: 0.7rem;
+            font-weight: 800;
+            letter-spacing: 1.4px;
+            color: var(--muted);
+            text-transform: uppercase;
+            margin-bottom: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .kpi-value {
+            font-size: 1.7rem;
+            font-weight: 900;
+            font-variant-numeric: tabular-nums;
+            line-height: 1.1;
+            margin-bottom: 6px;
+        }
+
+        .kpi-sub {
+            font-size: 0.78rem;
+            color: var(--muted);
+            line-height: 1.4;
+        }
+
+        .kpi-sub a {
+            color: var(--gold);
+            text-decoration: none;
+            font-family: monospace;
+            font-size: 0.75rem;
+        }
+
+        .kpi-sub a:hover { text-decoration: underline; }
+
+        /* TOOLBAR */
+        .panel {
+            background: rgba(31, 23, 19, 0.92);
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            padding: 16px 18px;
+            margin-bottom: 20px;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+        }
+
+        .panel-head {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 14px;
+        }
+
+        .panel-title {
+            font-size: 0.9rem;
+            font-weight: 800;
+            letter-spacing: 1.4px;
+            color: var(--gold);
+            text-transform: uppercase;
+        }
+
+        .controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 14px;
+        }
+
+        .search-input {
+            flex: 1;
+            min-width: 210px;
+            background: var(--bg-deep);
+            border: 1px solid var(--border);
+            color: var(--text);
+            font-family: inherit;
+            font-size: 0.85rem;
+            padding: 9px 13px;
+            border-radius: 11px;
+            outline: none;
+        }
+
+        .search-input:focus { border-color: var(--border-gold); }
+
+        .select-sort {
+            background: var(--bg-deep);
+            border: 1px solid var(--border);
+            color: var(--text);
+            font-family: inherit;
+            font-size: 0.8rem;
+            font-weight: 700;
+            padding: 9px 12px;
+            border-radius: 11px;
+            outline: none;
+        }
+
+        .filter-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-bottom: 14px;
+        }
+
+        .chip {
+            background: rgba(255, 255, 255, 0.04);
+            border: 1px solid var(--border);
+            color: var(--muted);
+            font-family: inherit;
+            font-size: 0.75rem;
+            font-weight: 700;
+            padding: 6px 12px;
+            border-radius: 999px;
+            cursor: pointer;
+        }
+
+        .chip.active {
+            background: rgba(255, 215, 0, 0.16);
+            border-color: rgba(255, 215, 0, 0.55);
+            color: var(--gold);
+        }
+
+        /* TABLE */
+        .table-wrap {
+            width: 100%;
+            overflow-x: auto;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            min-width: 820px;
+            font-size: 0.84rem;
+        }
+
+        th {
+            text-align: left;
+            padding: 10px 10px;
+            font-size: 0.68rem;
+            font-weight: 800;
+            letter-spacing: 1.1px;
+            text-transform: uppercase;
+            color: var(--muted);
+            border-bottom: 1px solid var(--border);
+            white-space: nowrap;
+        }
+
+        td {
+            padding: 11px 10px;
+            border-bottom: 1px solid rgba(232, 224, 213, 0.05);
+            vertical-align: middle;
+        }
+
+        tr:hover td {
+            background: rgba(255, 215, 0, 0.03);
+        }
+
+        .player-cell {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+        }
+
+        .player-name {
+            font-weight: 800;
+            color: var(--text);
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .wallet-mono {
+            font-family: monospace;
+            font-size: 0.72rem;
+            color: var(--muted);
+            text-decoration: none;
+        }
+
+        .wallet-mono:hover { color: var(--gold); text-decoration: underline; }
+
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 3px 8px;
+            border-radius: 999px;
+            font-size: 0.7rem;
+            font-weight: 800;
+            white-space: nowrap;
+        }
+
+        .badge-skr { background: rgba(255, 215, 0, 0.14); border: 1px solid rgba(255, 215, 0, 0.4); color: var(--gold); }
+        .badge-wallet { background: rgba(158, 150, 146, 0.14); border: 1px solid rgba(158, 150, 146, 0.35); color: #BDB6B2; }
+        .badge-claimed { background: rgba(102, 187, 106, 0.15); border: 1px solid rgba(102, 187, 106, 0.4); color: var(--green); }
+        .badge-ready { background: rgba(255, 215, 0, 0.14); border: 1px solid rgba(255, 215, 0, 0.45); color: var(--gold); }
+        .badge-locked { background: rgba(239, 83, 80, 0.13); border: 1px solid rgba(239, 83, 80, 0.35); color: #EF9A9A; }
+        .badge-none { background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border); color: var(--muted); }
+
+        .lvl-pill {
+            display: inline-block;
+            padding: 3px 9px;
+            border-radius: 8px;
+            background: rgba(212, 175, 55, 0.15);
+            border: 1px solid rgba(212, 175, 55, 0.35);
+            color: var(--gold);
+            font-weight: 800;
+            font-size: 0.76rem;
+        }
+
+        .num { font-variant-numeric: tabular-nums; font-weight: 800; }
+        .c-gold { color: var(--gold); }
+        .c-green { color: var(--green); }
+        .c-red { color: var(--red); }
+        .c-muted { color: var(--muted); }
+
+        .empty {
+            text-align: center;
+            padding: 28px 12px;
+            color: var(--muted);
+            font-size: 0.88rem;
+        }
+
+        /* AUTH MODAL */
+        .auth-box {
+            max-width: 380px;
+            margin: 80px auto;
+            background: var(--surface);
+            border: 1px solid var(--border-gold);
+            border-radius: 20px;
+            padding: 26px 22px;
+            text-align: center;
+        }
+
+        .auth-box h2 { margin-bottom: 8px; color: var(--gold); }
+        .auth-box p { font-size: 0.85rem; color: var(--muted); margin-bottom: 16px; }
+        .auth-box input {
+            width: 100%;
+            padding: 11px 14px;
+            border-radius: 12px;
+            border: 1px solid var(--border-gold);
+            background: var(--bg-deep);
+            color: var(--text);
+            font-family: inherit;
+            margin-bottom: 12px;
+        }
+
+        .hidden { display: none !important; }
+    </style>
+</head>
+
+<body>
+    <div id="authView" class="auth-box hidden">
+        <h2>🔒 Admin Access</h2>
+        <p>Introdu cheia de administrator (<code>ADMIN_KEY</code>) pentru a vizualiza raportul Play24 Backgammon.</p>
+        <input id="adminKeyInput" type="password" placeholder="Admin Key..." />
+        <button class="btn btn-gold" style="width:100%; justify-content:center; padding:11px;" onclick="submitAdminKey()">Accesează Dashboard</button>
+        <div id="authErr" style="color:var(--red); font-size:0.8rem; margin-top:10px;"></div>
+    </div>
+
+    <div id="mainView" class="wrap">
+        <div class="topbar">
+            <div class="brand">
+                <img src="/favicon.png" alt="Play24 Backgammon">
+                <div>
+                    <h1><span style="color:#D32F2F">Play</span>24 Backgammon · Admin</h1>
+                    <div class="sub" id="lastUpdated">Se încarcă datele live...</div>
+                </div>
+            </div>
+            <div class="top-actions">
+                <span class="pill-live"><span class="dot"></span> <span id="onlineBadge">0 ONLINE</span></span>
+                <button class="btn" onclick="loadData()">↻ Refresh</button>
+                <button class="btn btn-gold" onclick="exportCsv()">⬇ Export CSV</button>
+                <a class="btn" href="/">← Site</a>
+            </div>
+        </div>
+
+        <!-- TOP KPI CARDS -->
+        <div class="kpi-grid">
+            <div class="kpi-card gold">
+                <div class="kpi-label">
+                    <span>🏦 Escrow Wallet SKR</span>
+                    <span id="escrowStatusTag">LIVE</span>
+                </div>
+                <div class="kpi-value c-gold" id="kpiEscrowSkr">...</div>
+                <div class="kpi-sub" id="kpiEscrowSub">Se citește balanța on-chain...</div>
+            </div>
+
+            <div class="kpi-card">
+                <div class="kpi-label">
+                    <span>🎯 Total SKR Points (De Revendicat)</span>
+                    <span id="coverageTag"></span>
+                </div>
+                <div class="kpi-value" style="color:#F5EFE8" id="kpiUnclaimedTotal">...</div>
+                <div class="kpi-sub" id="kpiUnclaimedSub">...</div>
+            </div>
+
+            <div class="kpi-card green">
+                <div class="kpi-label"><span>✅ Total SKR Claimed</span></div>
+                <div class="kpi-value c-green" id="kpiClaimedTotal">...</div>
+                <div class="kpi-sub" id="kpiClaimedSub">...</div>
+            </div>
+
+            <div class="kpi-card">
+                <div class="kpi-label"><span>👥 Utilizatori Înregistrați</span></div>
+                <div class="kpi-value" id="kpiUsersTotal">...</div>
+                <div class="kpi-sub" id="kpiUsersSub">...</div>
+            </div>
+        </div>
+
+        <!-- ALL PLAYERS TABLE -->
+        <div class="panel">
+            <div class="panel-head">
+                <div class="panel-title">🎲 Toți Jucătorii (<span id="shownCount">0</span>)</div>
+            </div>
+
+            <div class="controls">
+                <input id="searchBox" class="search-input" type="text" placeholder="Caută după nume.skr sau adresă portofel..." oninput="renderUsers()" />
+                <select id="sortSelect" class="select-sort" onchange="renderUsers()">
+                    <option value="xp">Sort: XP / Level (mare → mic)</option>
+                    <option value="skrPoints">Sort: SKR Points de revendicat</option>
+                    <option value="claimed">Sort: SKR Revendicați</option>
+                    <option value="games">Sort: Meciuri jucate</option>
+                </select>
+            </div>
+
+            <div class="filter-row" id="filterRow">
+                <button class="chip active" data-filter="all" onclick="setFilter('all', this)">Toți</button>
+                <button class="chip" data-filter="skr" onclick="setFilter('skr', this)">Cu .skr</button>
+                <button class="chip" data-filter="noskr" onclick="setFilter('noskr', this)">Fără .skr (wallet)</button>
+                <button class="chip" data-filter="haspoints" onclick="setFilter('haspoints', this)">Cu SKR Points &gt; 0</button>
+                <button class="chip" data-filter="claimed" onclick="setFilter('claimed', this)">Au dat Claim</button>
+                <button class="chip" data-filter="unclaimed" onclick="setFilter('unclaimed', this)">Nu au dat Claim</button>
+            </div>
+
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Jucător / Portofel</th>
+                            <th>Identitate</th>
+                            <th>Level</th>
+                            <th>XP</th>
+                            <th>Meciuri (W / L)</th>
+                            <th>SKR Points</th>
+                            <th>Claimed SKR</th>
+                            <th>Status Claim</th>
+                        </tr>
+                    </thead>
+                    <tbody id="usersTbody">
+                        <tr><td colspan="9" class="empty">Se încarcă jucătorii...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- RECENT CLAIMS LEDGER -->
+        <div class="panel">
+            <div class="panel-head">
+                <div class="panel-title">⛓️ Istoric Claim-uri On-Chain (<span id="claimsCount">0</span>)</div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Data</th>
+                            <th>Jucător</th>
+                            <th>Portofel</th>
+                            <th>Sumă</th>
+                            <th>Tranzacție Solscan</th>
+                        </tr>
+                    </thead>
+                    <tbody id="claimsTbody">
+                        <tr><td colspan="5" class="empty">Niciun claim înregistrat încă.</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let state = null;
+        let currentFilter = 'all';
+
+        function getAdminKey() {
+            return sessionStorage.getItem('p24_admin_key') || '';
+        }
+
+        function submitAdminKey() {
+            const val = document.getElementById('adminKeyInput').value.trim();
+            sessionStorage.setItem('p24_admin_key', val);
+            loadData();
+        }
+
+        function fmtNum(n, dec = 0) {
+            if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
+            return Number(n).toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec });
+        }
+
+        function shortAddr(w) {
+            if (!w || w.length <= 12) return w || '';
+            return w.slice(0, 6) + '...' + w.slice(-6);
+        }
+
+        function fmtDate(iso) {
+            if (!iso) return '—';
+            try {
+                const d = new Date(iso);
+                return d.toLocaleDateString('ro-RO', { day: '2-digit', month: 'short', year: 'numeric' }) + ' ' +
+                    d.toLocaleTimeString('ro-RO', { hour: '2-digit', minute: '2-digit' });
+            } catch (e) { return '—'; }
+        }
+
+        function escHtml(str) {
+            return String(str || '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+        }
+
+        function setFilter(f, btn) {
+            currentFilter = f;
+            document.querySelectorAll('#filterRow .chip').forEach(c => c.classList.remove('active'));
+            if (btn) btn.classList.add('active');
+            renderUsers();
+        }
+
+        async function loadData() {
+            const headers = {};
+            const key = getAdminKey();
+            if (key) headers['x-admin-key'] = key;
+
+            try {
+                const res = await fetch('/api/admin/overview', { headers, cache: 'no-store' });
+                if (res.status === 401) {
+                    document.getElementById('mainView').classList.add('hidden');
+                    document.getElementById('authView').classList.remove('hidden');
+                    if (key) document.getElementById('authErr').textContent = 'Cheie incorectă. Încearcă din nou.';
+                    return;
+                }
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Eroare server');
+
+                document.getElementById('authView').classList.add('hidden');
+                document.getElementById('mainView').classList.remove('hidden');
+                state = data;
+                renderSummary();
+                renderUsers();
+                renderClaims();
+            } catch (err) {
+                document.getElementById('lastUpdated').textContent = 'Eroare la încărcare: ' + err.message;
+            }
+        }
+
+        function renderSummary() {
+            if (!state) return;
+            const { escrow, summary, updatedAt } = state;
+
+            document.getElementById('onlineBadge').textContent = `${summary.onlineNow || 0} ONLINE`;
+            document.getElementById('lastUpdated').textContent = 'Actualizat live: ' + fmtDate(updatedAt);
+
+            // Escrow KPI
+            const escrowVal = escrow.skrBalance !== null ? `${fmtNum(escrow.skrBalance, 2)} SKR` : 'Eroare RPC';
+            document.getElementById('kpiEscrowSkr').textContent = escrowVal;
+            document.getElementById('escrowStatusTag').textContent = escrow.enabled ? '✅ ACTIV' : '⚠️ READ-ONLY';
+            document.getElementById('kpiEscrowSub').innerHTML =
+                `Gas: <strong style="color:#F5EFE8">${escrow.solBalance !== null ? escrow.solBalance + ' SOL' : '—'}</strong> · ` +
+                `<a href="https://solscan.io/account/${escrow.wallet}" target="_blank" rel="noopener">${shortAddr(escrow.wallet)} ↗</a>`;
+
+            // Unclaimed SKR Points KPI
+            document.getElementById('kpiUnclaimedTotal').textContent = `${fmtNum(summary.totalUnclaimedSkrPoints)} SKR PTS`;
+            const covEl = document.getElementById('coverageTag');
+            if (escrow.surplusVsClaimable !== null) {
+                if (escrow.surplusVsTotal >= 0) {
+                    covEl.innerHTML = `<span class="c-green">✔ Acoperit 100%</span>`;
+                } else if (escrow.surplusVsClaimable >= 0) {
+                    covEl.innerHTML = `<span style="color:var(--amber)">⚠ Acoperă .skr</span>`;
+                } else {
+                    covEl.innerHTML = `<span class="c-red">⚠ Necesar +${fmtNum(Math.abs(escrow.surplusVsClaimable), 0)} SKR</span>`;
+                }
+            }
+            document.getElementById('kpiUnclaimedSub').innerHTML =
+                `Pot da claim acum (<strong>.skr</strong>): <strong class="c-gold">${fmtNum(summary.claimableNowSkrPoints)} SKR</strong><br>` +
+                `Blocate (fără .skr): <strong style="color:#BDB6B2">${fmtNum(summary.lockedNoSkrPoints)} SKR</strong>`;
+
+            // Claimed KPI
+            document.getElementById('kpiClaimedTotal').textContent = `${fmtNum(summary.totalClaimedSkr)} SKR`;
+            document.getElementById('kpiClaimedSub').textContent =
+                `${summary.usersWhoClaimed} utilizatori au dat claim (${summary.totalClaimsCount} tranzacții on-chain)`;
+
+            // Users KPI
+            document.getElementById('kpiUsersTotal').textContent = fmtNum(summary.totalUsers);
+            document.getElementById('kpiUsersSub').innerHTML =
+                `<strong class="c-gold">${summary.skrDomainUsers}</strong> cu domeniu .skr · ` +
+                `<strong style="color:#BDB6B2">${summary.walletOnlyUsers}</strong> doar portofel`;
+        }
+
+        function getFilteredUsers() {
+            if (!state) return [];
+            const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
+            const sortBy = document.getElementById('sortSelect').value;
+
+            let list = state.users.filter(u => {
+                if (q && !(u.name || '').toLowerCase().includes(q) && !(u.wallet || '').toLowerCase().includes(q)) {
+                    return false;
+                }
+                if (currentFilter === 'skr') return u.hasSkrDomain;
+                if (currentFilter === 'noskr') return !u.hasSkrDomain;
+                if (currentFilter === 'haspoints') return u.skrPoints > 0;
+                if (currentFilter === 'claimed') return u.hasClaimed;
+                if (currentFilter === 'unclaimed') return !u.hasClaimed;
+                return true;
+            });
+
+            list.sort((a, b) => {
+                if (sortBy === 'skrPoints') return (b.skrPoints - a.skrPoints) || (b.xp - a.xp);
+                if (sortBy === 'claimed') return (b.totalClaimedSkrPoints - a.totalClaimedSkrPoints) || (b.xp - a.xp);
+                if (sortBy === 'games') return ((b.wins + b.losses) - (a.wins + a.losses)) || (b.xp - a.xp);
+                return (b.xp - a.xp) || (b.wins - a.wins);
+            });
+            return list;
+        }
+
+        function renderUsers() {
+            const list = getFilteredUsers();
+            document.getElementById('shownCount').textContent = list.length;
+            const tbody = document.getElementById('usersTbody');
+            if (list.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="9" class="empty">Niciun utilizator nu corespunde filtrului.</td></tr>';
+                return;
+            }
+
+            tbody.innerHTML = list.map((u, idx) => {
+                const totalGames = u.wins + u.losses;
+                const spGames = u.singleWins + u.singleLosses;
+                const mpGames = u.multiWins + u.multiLosses;
+
+                let claimBadge = '<span class="badge badge-none">— Fără puncte</span>';
+                if (u.hasClaimed && u.skrPoints === 0) {
+                    const txLink = u.lastClaimSig
+                        ? ` <a class="wallet-mono" style="color:var(--gold)" href="https://solscan.io/tx/${u.lastClaimSig}" target="_blank" rel="noopener">Tx ↗</a>`
+                        : '';
+                    claimBadge = `<span class="badge badge-claimed">✅ A dat Claim</span>${txLink}`;
+                } else if (u.hasClaimed && u.skrPoints > 0 && u.hasSkrDomain) {
+                    claimBadge = `<span class="badge badge-claimed">✅ Claimed</span> <span class="badge badge-ready">+${u.skrPoints} gata</span>`;
+                } else if (u.skrPoints > 0 && u.hasSkrDomain) {
+                    claimBadge = `<span class="badge badge-ready">🟡 Poate da Claim</span>`;
+                } else if (u.skrPoints > 0 && !u.hasSkrDomain) {
+                    claimBadge = `<span class="badge badge-locked">🔒 Necesită .skr</span>`;
+                }
+
+                return `<tr>
+                    <td class="c-muted num">${idx + 1}</td>
+                    <td>
+                        <div class="player-cell">
+                            <span class="player-name">
+                                ${u.isOnline ? '<span class="dot" title="Online acum"></span>' : ''}
+                                ${escHtml(u.name)}
+                            </span>
+                            <a class="wallet-mono" href="https://solscan.io/account/${u.wallet}" target="_blank" rel="noopener">${shortAddr(u.wallet)}</a>
+                        </div>
+                    </td>
+                    <td>${u.hasSkrDomain ? '<span class="badge badge-skr">✓ .SKR</span>' : '<span class="badge badge-wallet">Wallet only</span>'}</td>
+                    <td><span class="lvl-pill">LVL ${u.level}</span></td>
+                    <td class="num">${fmtNum(u.xp)} XP</td>
+                    <td>
+                        <span class="c-green num">${u.wins}W</span> / <span class="c-red num">${u.losses}L</span>
+                        <div style="font-size:0.7rem; color:var(--muted)">${totalGames} total (SP: ${spGames} · 1v1: ${mpGames})</div>
+                    </td>
+                    <td class="num ${u.skrPoints > 0 ? 'c-gold' : 'c-muted'}">${fmtNum(u.skrPoints)} PTS</td>
+                    <td class="num ${u.totalClaimedSkrPoints > 0 ? 'c-green' : 'c-muted'}">${fmtNum(u.totalClaimedSkrPoints)} SKR</td>
+                    <td>${claimBadge}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        function renderClaims() {
+            if (!state) return;
+            const list = state.recentClaims || [];
+            document.getElementById('claimsCount').textContent = list.length;
+            const tbody = document.getElementById('claimsTbody');
+            if (list.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="5" class="empty">Niciun claim on-chain înregistrat încă.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = list.map(c => `<tr>
+                <td class="c-muted">${fmtDate(c.createdAt)}</td>
+                <td style="font-weight:800">${escHtml(c.name)}</td>
+                <td><a class="wallet-mono" href="https://solscan.io/account/${c.wallet}" target="_blank" rel="noopener">${shortAddr(c.wallet)}</a></td>
+                <td class="num c-green">+${fmtNum(c.amountSkr)} SKR</td>
+                <td><a class="wallet-mono" style="color:var(--gold)" href="https://solscan.io/tx/${c.signature}" target="_blank" rel="noopener">${shortAddr(c.signature)} ↗</a></td>
+            </tr>`).join('');
+        }
+
+        function exportCsv() {
+            const list = getFilteredUsers();
+            if (!list.length) return;
+            const header = ['Rank', 'Name', 'Wallet', 'HasSkrDomain', 'Level', 'XP', 'Wins', 'Losses', 'SingleWins', 'SingleLosses', 'MultiWins', 'MultiLosses', 'SkrPointsUnclaimed', 'TotalClaimedSkr', 'HasClaimed'];
+            const rows = list.map((u, i) => [
+                i + 1, `"${(u.name || '').replace(/"/g, '""')}"`, u.wallet, u.hasSkrDomain, u.level, u.xp,
+                u.wins, u.losses, u.singleWins, u.singleLosses, u.multiWins, u.multiLosses,
+                u.skrPoints, u.totalClaimedSkrPoints, u.hasClaimed
+            ].join(','));
+            const blob = new Blob([[header.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `play24-backgammon-users-${new Date().toISOString().slice(0, 10)}.csv`;
+            a.click();
+            URL.revokeObjectURL(url);
+        }
+
+        loadData();
+        setInterval(loadData, 20000);
+    </script>
+</body>
+
+</html>
