@@ -333,6 +333,7 @@ let dbType = 'lowdb';
 let User; // Mongoose Model
 let StakeMatch; // Mongoose Model for SKR Staked Matches
 let MatchHistory; // Mongoose Model for ALL Multiplayer Matches (Free & Stake)
+let ClaimRecord; // Mongoose Model for SKR Points Claims
 let db;   // LowDB Instance
 
 // Social Tracker
@@ -368,9 +369,20 @@ if (process.env.MONGO_URI) {
         multiWins: { type: Number, default: 0 },
         multiLosses: { type: Number, default: 0 },
         xp: { type: Number, default: 0 },
-        level: { type: Number, default: 1 }
+        level: { type: Number, default: 1 },
+        skrPoints: { type: Number, default: 0 },
+        totalClaimedSkrPoints: { type: Number, default: 0 }
     });
     User = mongoose.model('User', userSchema);
+
+    const claimRecordSchema = new mongoose.Schema({
+        wallet: { type: String, required: true, index: true },
+        name: { type: String, default: '' },
+        amountSkr: { type: Number, required: true },
+        signature: { type: String, required: true },
+        createdAt: { type: Date, default: Date.now }
+    });
+    ClaimRecord = mongoose.model('ClaimRecord', claimRecordSchema);
 
     const matchHistorySchema = new mongoose.Schema({
         roomId: { type: String, required: true, unique: true },
@@ -427,7 +439,7 @@ const getUser = async (wallet) => {
         let user = await User.findOne({ wallet });
         if (!user) {
             console.log(`[SERVER-MONGO] Creating new user for ${wallet}`);
-            user = new User({ wallet, wins: 0, losses: 0, xp: 0, level: 1, name: '', avatar: null });
+            user = new User({ wallet, wins: 0, losses: 0, xp: 0, level: 1, skrPoints: 0, totalClaimedSkrPoints: 0, name: '', avatar: null });
             await user.save();
         }
         return user.toObject(); // Return plain object
@@ -435,7 +447,7 @@ const getUser = async (wallet) => {
         const user = db.get('users').find({ wallet }).value();
         if (!user) {
             console.log(`[SERVER-LOWDB] Creating new user for ${wallet}`);
-            const newUser = { wallet, wins: 0, losses: 0, xp: 0, level: 1, name: '', avatar: null };
+            const newUser = { wallet, wins: 0, losses: 0, xp: 0, level: 1, skrPoints: 0, totalClaimedSkrPoints: 0, name: '', avatar: null };
             db.get('users').push(newUser).write();
             return newUser;
         }
@@ -451,7 +463,9 @@ const formatUserStats = (user) => ({
     multiWins: user?.multiWins || 0,
     multiLosses: user?.multiLosses || 0,
     xp: user?.xp || 0,
-    level: user?.level || 1
+    level: user?.level || 1,
+    skrPoints: user?.skrPoints || 0,
+    totalClaimedSkrPoints: user?.totalClaimedSkrPoints || 0
 });
 
 const recordMultiplayerMatch = async ({ game, winnerData, loserData, reason = 'win', payoutSig = null }) => {
@@ -493,54 +507,100 @@ const recordMultiplayerMatch = async ({ game, winnerData, loserData, reason = 'w
     }
 };
 
-const updateStats = async (wallet, result, mode = 'multi') => {
-    // result = 'win' or 'loss', mode = 'single' or 'multi'
+const LEVEL_UP_SKR_REWARD = 30; // +30 SKR Points per level up (1 SKR Point = 1 SKR)
+const XP_RULES = {
+    single: { win: 10, loss: 5 },
+    multi_free: { win: 20, loss: 10 },
+    multi_stake: { win: 30, loss: 15 }
+};
+
+const resolveXpGain = (result, mode = 'multi_free') => {
+    const normalized = mode === 'multi' ? 'multi_free' : mode;
+    const rule = XP_RULES[normalized] || XP_RULES.multi_free;
+    return result === 'win' ? rule.win : rule.loss;
+};
+
+const updateStats = async (wallet, result, mode = 'multi_free') => {
+    // result = 'win' or 'loss', mode = 'single' | 'multi_free' | 'multi_stake'
+    const xpGain = resolveXpGain(result, mode);
+    const isSingle = mode === 'single';
+
     if (dbType === 'mongo') {
         const user = await User.findOne({ wallet });
         if (user) {
+            const oldLevel = user.level || (Math.floor((user.xp || 0) / 100) + 1);
             if (result === 'win') {
-                user.wins += 1;
-                user.xp += 20;
-                if (mode === 'single') user.singleWins = (user.singleWins || 0) + 1;
+                user.wins = (user.wins || 0) + 1;
+                user.xp = (user.xp || 0) + xpGain;
+                if (isSingle) user.singleWins = (user.singleWins || 0) + 1;
                 else user.multiWins = (user.multiWins || 0) + 1;
             } else {
-                user.losses += 1;
-                user.xp += 5;
-                if (mode === 'single') user.singleLosses = (user.singleLosses || 0) + 1;
+                user.losses = (user.losses || 0) + 1;
+                user.xp = (user.xp || 0) + xpGain;
+                if (isSingle) user.singleLosses = (user.singleLosses || 0) + 1;
                 else user.multiLosses = (user.multiLosses || 0) + 1;
             }
-            // Level up logic
             const newLevel = Math.floor(user.xp / 100) + 1;
-            if (newLevel > user.level) {
+            let rewardSkrPoints = 0;
+            if (newLevel > oldLevel) {
+                const levelsGained = newLevel - oldLevel;
+                rewardSkrPoints = levelsGained * LEVEL_UP_SKR_REWARD;
                 user.level = newLevel;
+                user.skrPoints = (user.skrPoints || 0) + rewardSkrPoints;
             }
             await user.save();
-            console.log(`[SERVER-MONGO] Updated stats (${mode} ${result}) for ${wallet}`);
+            console.log(`[SERVER-MONGO] Updated stats (${mode} ${result} +${xpGain}XP) for ${wallet}${rewardSkrPoints > 0 ? ` | LEVEL UP ${oldLevel}->${newLevel} (+${rewardSkrPoints} SKR pts)` : ''}`);
+            return { xpGain, oldLevel, newLevel: user.level, leveledUp: rewardSkrPoints > 0, rewardSkrPoints };
         }
     } else {
         const user = db.get('users').find({ wallet });
         if (user.value()) {
             const current = user.value();
+            const oldLevel = current.level || (Math.floor((current.xp || 0) / 100) + 1);
             let updates = {};
             if (result === 'win') {
-                updates.wins = current.wins + 1;
-                updates.xp = current.xp + 20;
-                if (mode === 'single') updates.singleWins = (current.singleWins || 0) + 1;
+                updates.wins = (current.wins || 0) + 1;
+                updates.xp = (current.xp || 0) + xpGain;
+                if (isSingle) updates.singleWins = (current.singleWins || 0) + 1;
                 else updates.multiWins = (current.multiWins || 0) + 1;
             } else {
-                updates.losses = current.losses + 1;
-                updates.xp = current.xp + 5;
-                if (mode === 'single') updates.singleLosses = (current.singleLosses || 0) + 1;
+                updates.losses = (current.losses || 0) + 1;
+                updates.xp = (current.xp || 0) + xpGain;
+                if (isSingle) updates.singleLosses = (current.singleLosses || 0) + 1;
                 else updates.multiLosses = (current.multiLosses || 0) + 1;
             }
             const newLevel = Math.floor(updates.xp / 100) + 1;
-            if (newLevel > current.level) {
+            let rewardSkrPoints = 0;
+            if (newLevel > oldLevel) {
+                const levelsGained = newLevel - oldLevel;
+                rewardSkrPoints = levelsGained * LEVEL_UP_SKR_REWARD;
                 updates.level = newLevel;
+                updates.skrPoints = (current.skrPoints || 0) + rewardSkrPoints;
             }
             user.assign(updates).write();
-            console.log(`[SERVER-LOWDB] Updated stats (${mode} ${result}) for ${wallet}`);
+            console.log(`[SERVER-LOWDB] Updated stats (${mode} ${result} +${xpGain}XP) for ${wallet}`);
+            return { xpGain, oldLevel, newLevel: updates.level || oldLevel, leveledUp: rewardSkrPoints > 0, rewardSkrPoints };
         }
     }
+    return { xpGain: 0, oldLevel: 1, newLevel: 1, leveledUp: false, rewardSkrPoints: 0 };
+};
+
+const emitProfileUpdate = (targetSocketId, user, statRes = null) => {
+    if (!targetSocketId || !user) return;
+    const payload = {
+        name: user.name,
+        avatar: user.avatar,
+        stats: formatUserStats(user)
+    };
+    if (statRes && statRes.leveledUp && statRes.rewardSkrPoints > 0) {
+        payload.levelUp = {
+            oldLevel: statRes.oldLevel,
+            newLevel: statRes.newLevel,
+            rewardSkrPoints: statRes.rewardSkrPoints,
+            totalSkrPoints: user.skrPoints || 0
+        };
+    }
+    io.to(targetSocketId).emit('user_profile_update', payload);
 };
 
 const updateUserProfile = async (wallet, name, avatar) => {
@@ -622,6 +682,105 @@ app.get('/escrow-info', (req, res) => {
         skrMint: SKR_MINT_STR,
         feePercent: Math.round(PLATFORM_FEE_RATE * 100)
     });
+});
+
+// --- CLAIM SKR POINTS (1 SKR POINT = 1 SKR FROM ESCROW/REWARD WALLET) ---
+const claimingWallets = new Set();
+
+app.post('/api/claim-skr-points', async (req, res) => {
+    const wallet = typeof req.body?.wallet === 'string' ? req.body.wallet.trim() : '';
+    if (!wallet || wallet.startsWith('Guest')) {
+        return res.status(400).json({ error: 'Connect your Solana wallet to claim SKR Points.' });
+    }
+    try {
+        new PublicKey(wallet);
+    } catch (e) {
+        return res.status(400).json({ error: 'Invalid Solana wallet address.' });
+    }
+    if (!escrowKeyPair) {
+        return res.status(503).json({ error: 'Reward payout wallet is not configured yet.' });
+    }
+    if (claimingWallets.has(wallet)) {
+        return res.status(429).json({ error: 'Claim already in progress. Please wait...' });
+    }
+
+    claimingWallets.add(wallet);
+    let pointsToClaim = 0;
+    let userName = '';
+
+    try {
+        if (dbType === 'mongo') {
+            const before = await User.findOneAndUpdate(
+                { wallet, skrPoints: { $gt: 0 } },
+                { $set: { skrPoints: 0 } },
+                { new: false }
+            );
+            if (!before || !before.skrPoints || before.skrPoints <= 0) {
+                return res.status(400).json({ error: 'No SKR Points available to claim yet. Level up to earn +30 SKR Points!' });
+            }
+            pointsToClaim = before.skrPoints;
+            userName = before.name || formatShortWallet(wallet);
+        } else {
+            const rec = db.get('users').find({ wallet });
+            const cur = rec.value();
+            if (!cur || !cur.skrPoints || cur.skrPoints <= 0) {
+                return res.status(400).json({ error: 'No SKR Points available to claim yet. Level up to earn +30 SKR Points!' });
+            }
+            pointsToClaim = cur.skrPoints;
+            userName = cur.name || formatShortWallet(wallet);
+            rec.assign({ skrPoints: 0 }).write();
+        }
+
+        // Send 1 SKR per SKR Point on Solana Mainnet
+        const payout = await sendEscrowSkr(wallet, pointsToClaim, 'level_reward_claim');
+        if (!payout.success) {
+            // Rollback atomically if on-chain transfer failed
+            if (dbType === 'mongo') {
+                await User.updateOne({ wallet }, { $inc: { skrPoints: pointsToClaim } });
+            } else {
+                const rec = db.get('users').find({ wallet });
+                const cur = rec.value();
+                if (cur) rec.assign({ skrPoints: (cur.skrPoints || 0) + pointsToClaim }).write();
+            }
+            return res.status(500).json({ error: payout.error || 'On-chain SKR transfer failed. Your SKR Points were safely restored.' });
+        }
+
+        // Persist claim record & increment totalClaimedSkrPoints
+        if (dbType === 'mongo') {
+            await User.updateOne({ wallet }, { $inc: { totalClaimedSkrPoints: pointsToClaim } });
+            if (ClaimRecord) {
+                await ClaimRecord.create({
+                    wallet,
+                    name: userName,
+                    amountSkr: pointsToClaim,
+                    signature: payout.signature,
+                    createdAt: new Date()
+                });
+            }
+        } else {
+            const rec = db.get('users').find({ wallet });
+            const cur = rec.value();
+            if (cur) rec.assign({ totalClaimedSkrPoints: (cur.totalClaimedSkrPoints || 0) + pointsToClaim }).write();
+        }
+
+        const updatedUser = await getUser(wallet);
+        const activeSid = onlineWallets.get(wallet);
+        if (activeSid) {
+            emitProfileUpdate(activeSid, updatedUser, null);
+        }
+
+        return res.json({
+            ok: true,
+            amountSkr: pointsToClaim,
+            signature: payout.signature,
+            stats: formatUserStats(updatedUser)
+        });
+    } catch (err) {
+        console.error('[CLAIM] Error:', err);
+        return res.status(500).json({ error: err.message || 'Claim failed.' });
+    } finally {
+        claimingWallets.delete(wallet);
+    }
 });
 
 app.get('/api/escrow/matches', async (req, res) => {
@@ -1305,24 +1464,17 @@ io.on('connection', (socket) => {
                 if (game.playerData[loserSocketId] && game.playerData[winnerSocketId]) {
                     const lWallet = game.playerData[loserSocketId].wallet;
                     const wWallet = game.playerData[winnerSocketId].wallet;
+                    const multiMode = Number(game.stakeSkr || 0) > 0 ? 'multi_stake' : 'multi_free';
 
+                    // Resigning player gets NO loss and NO XP
                     if (lWallet && !lWallet.startsWith('Guest')) {
-                        await updateStats(lWallet, 'loss', 'multi');
-                        const updatedL = await getUser(lWallet);
-                        io.to(loserSocketId).emit('user_profile_update', {
-                            name: updatedL.name,
-                            avatar: updatedL.avatar,
-                            stats: formatUserStats(updatedL)
-                        });
+                        const unchangedL = await getUser(lWallet);
+                        emitProfileUpdate(loserSocketId, unchangedL, null);
                     }
                     if (wWallet && !wWallet.startsWith('Guest')) {
-                        await updateStats(wWallet, 'win', 'multi');
+                        const wRes = await updateStats(wWallet, 'win', multiMode);
                         const updatedW = await getUser(wWallet);
-                        io.to(winnerSocketId).emit('user_profile_update', {
-                            name: updatedW.name,
-                            avatar: updatedW.avatar,
-                            stats: formatUserStats(updatedW)
-                        });
+                        emitProfileUpdate(winnerSocketId, updatedW, wRes);
                     }
                     await recordMultiplayerMatch({
                         game,
@@ -1370,23 +1522,16 @@ io.on('connection', (socket) => {
                 const lData = game.playerData[loserSocketId];
 
                 if (wData && lData) {
+                    const multiMode = Number(game.stakeSkr || 0) > 0 ? 'multi_stake' : 'multi_free';
                     if (wData.wallet && !wData.wallet.startsWith('Guest')) {
-                        await updateStats(wData.wallet, 'win', 'multi');
+                        const wRes = await updateStats(wData.wallet, 'win', multiMode);
                         const updatedW = await getUser(wData.wallet);
-                        io.to(winnerSocketId).emit('user_profile_update', {
-                            name: updatedW.name,
-                            avatar: updatedW.avatar,
-                            stats: formatUserStats(updatedW)
-                        });
+                        emitProfileUpdate(winnerSocketId, updatedW, wRes);
                     }
                     if (lData.wallet && !lData.wallet.startsWith('Guest')) {
-                        await updateStats(lData.wallet, 'loss', 'multi');
+                        const lRes = await updateStats(lData.wallet, 'loss', multiMode);
                         const updatedL = await getUser(lData.wallet);
-                        io.to(loserSocketId).emit('user_profile_update', {
-                            name: updatedL.name,
-                            avatar: updatedL.avatar,
-                            stats: formatUserStats(updatedL)
-                        });
+                        emitProfileUpdate(loserSocketId, updatedL, lRes);
                     }
                     await recordMultiplayerMatch({
                         game,
@@ -1835,13 +1980,9 @@ io.on('connection', (socket) => {
     // 8. SINGLE PLAYER STATS
     socket.on('update_single_player_stats', async ({ wallet, result }) => {
         if (wallet && !wallet.startsWith('Guest')) {
-            await updateStats(wallet, result, 'single');
+            const spRes = await updateStats(wallet, result, 'single');
             const user = await getUser(wallet);
-            socket.emit('user_profile_update', {
-                name: user.name,
-                avatar: user.avatar,
-                stats: formatUserStats(user)
-            });
+            emitProfileUpdate(socket.id, user, spRes);
         }
     });
 
@@ -1897,8 +2038,11 @@ io.on('connection', (socket) => {
                                 if (winnerSocketId) {
                                     const wData = game.playerData[winnerSocketId];
                                     const lData = game.playerData[socket.id] || { wallet, name: formatShortWallet(wallet) };
+                                    const multiMode = Number(game.stakeSkr || 0) > 0 ? 'multi_stake' : 'multi_free';
                                     if (wData && wData.wallet && !wData.wallet.startsWith('Guest')) {
-                                        await updateStats(wData.wallet, 'win', 'multi');
+                                        const wRes = await updateStats(wData.wallet, 'win', multiMode);
+                                        const updatedW = await getUser(wData.wallet);
+                                        emitProfileUpdate(winnerSocketId, updatedW, wRes);
                                     }
                                     await recordMultiplayerMatch({
                                         game,
@@ -1910,7 +2054,8 @@ io.on('connection', (socket) => {
                                 }
                                 // Update Loser (The one who disconnected)
                                 if (wallet && !wallet.startsWith('Guest')) {
-                                    await updateStats(wallet, 'loss', 'multi');
+                                    const multiMode = Number(game.stakeSkr || 0) > 0 ? 'multi_stake' : 'multi_free';
+                                    await updateStats(wallet, 'loss', multiMode);
                                     // (Emit not possible here usually as socket is gone, but syncs on next join)
                                 }
 
