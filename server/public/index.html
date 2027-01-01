@@ -4,10 +4,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Play24 Backgammon — Classic Strategy &amp; 1v1 SKR Duels on Solana Mobile</title>
-    <meta name="description" content="Play24 Backgammon is a Warm Luxury Minimalist backgammon dApp built for Solana Mobile and Seeker. Connect with your .skr identity, challenge live players in 1v1 Free or SKR Escrow duels, and climb the Global Top 100.">
+    <title>Play24 Backgammon — 1v1 SKR Duels &amp; Round-Robin Tournaments on Solana Mobile</title>
+    <meta name="description" content="Play24 Backgammon is a server-authoritative backgammon dApp built for Solana Mobile and Seeker. Connect with Seed Vault, Solflare, or Phantom, play 1v1 SKR Escrow duels, host Round-Robin Tournaments (60/25/10/5), and earn +30 SKR Points every Level Up.">
     <meta property="og:title" content="Play24 Backgammon — Powered by Solana">
-    <meta property="og:description" content="Challenge .skr Seeker players in real-time 1v1 Free or SKR Escrow backgammon duels, play Easy &amp; Hard AI, and track your live match history on Solana Mobile.">
+    <meta property="og:description" content="Server-verified 1v1 Free &amp; SKR Escrow duels, Round-Robin Tournaments with automatic 60/25/10/5 on-chain payouts, +30 SKR Points per Level Up, and live Win Probability on Solana Mobile.">
     <link rel="canonical" href="https://backgammon.play24.ro/">
     <meta property="og:url" content="https://backgammon.play24.ro/">
     <meta property="og:type" content="website">
@@ -667,8 +667,10 @@
             </a>
             <nav class="nav-links">
                 <a href="#features">Features</a>
-                <a href="#escrow">1v1 SKR Escrow</a>
-                <a href="#rankings">Live Rankings</a>
+                <a href="#tournaments">Tournaments</a>
+                <a href="#escrow">SKR Escrow</a>
+                <a href="#howto">How to Play</a>
+                <a href="#rankings">Rankings</a>
                 <a href="/terms">Terms</a>
                 <a href="/privacy">Privacy</a>
             </nav>
@@ -701,14 +703,15 @@
         <!-- Hero -->
         <section class="hero">
             <div>
-                <span class="hero-kicker">🎲 Built for Solana Mobile &amp; Seeker</span>
-                <h1>Classic Backgammon.<br><span class="accent-red">1v1</span> <span class="accent-gold">SKR</span> Duels.</h1>
+                <span class="hero-kicker">🎲 v1.0.1 · Server-Authoritative on Solana Mobile</span>
+                <h1>Classic Backgammon.<br><span class="accent-red">1v1</span> &amp; <span class="accent-gold">SKR</span> Tournaments.</h1>
                 <p class="hero-sub">
-                    Play timeless backgammon in a warm luxury minimalist mobile experience. Connect with your verified <strong style="color:#FFD700">.skr</strong> Seeker identity, challenge live online opponents for Free or SKR Escrow stakes, and climb the Global Top 100.
+                    Play server-verified backgammon on Solana Mobile &amp; Seeker. Connect with <strong style="color:#FFD700">Seed Vault, Solflare, or Phantom</strong>, challenge <strong style="color:#FFD700">.skr</strong> players in 1v1 Escrow duels or Round-Robin Tournaments, and earn <strong style="color:#66BB6A">+30 SKR Points</strong> on every Level Up.
                 </p>
                 <div class="hero-actions">
-                    <a href="#rankings" class="btn-primary">🏆 Live Rankings</a>
-                    <a href="#escrow" class="btn-secondary">⛓️ How SKR Escrow Works</a>
+                    <a href="#tournaments" class="btn-primary">🏆 Tournaments</a>
+                    <a href="#rankings" class="btn-secondary">📊 Live Rankings</a>
+                    <a href="#howto" class="btn-secondary">📖 How to Play</a>
                 </div>
                 <div class="hero-stats">
                     <div class="hero-stat">
@@ -720,8 +723,8 @@
                         <div class="hero-stat-val" id="stat-players">—</div>
                     </div>
                     <div class="hero-stat">
-                        <div class="hero-stat-label">Escrow Payout</div>
-                        <div class="hero-stat-val gold">95%</div>
+                        <div class="hero-stat-label">Level-Up Bonus</div>
+                        <div class="hero-stat-val gold">+30 SKR</div>
                     </div>
                 </div>
             </div>
@@ -744,9 +747,10 @@
                 </div>
                 <div class="hero-card-sub">Powered by Solana</div>
                 <div class="hero-mini-pills">
-                    <span class="mini-pill gold">MWA 2.0 + SIWS</span>
-                    <span class="mini-pill">.skr Identity</span>
-                    <span class="mini-pill">5 / 10 / 15 / 20 / Custom SKR</span>
+                    <span class="mini-pill gold">Server Crypto RNG</span>
+                    <span class="mini-pill">Seed Vault · Solflare · Phantom</span>
+                    <span class="mini-pill">Round-Robin 60/25/10/5</span>
+                    <span class="mini-pill gold">SIWS Ed25519 + .skr</span>
                 </div>
             </div>
         </section>
@@ -754,29 +758,73 @@
         <!-- Features -->
         <section id="features">
             <div class="sec-head">
-                <div class="sec-kicker">Core Experience</div>
-                <h2 class="sec-title">Crafted for Seeker &amp; Competitive Play</h2>
+                <div class="sec-kicker">Latest Release · v1.0.1 (Build 3)</div>
+                <h2 class="sec-title">Server-Verified Fair Play &amp; Competitive Rewards</h2>
             </div>
             <div class="grid-4">
                 <div class="card gold-edge">
                     <div class="card-icon">🔐</div>
-                    <h3>Solana MWA 2.0 &amp; Locked .skr Identity</h3>
-                    <p>Sign in securely with Seed Vault, Phantom, or Solflare using Sign In With Solana (SIWS). Your verified <strong>.skr</strong> domain is your official table handle — no spoofed names, real Mainnet SOL &amp; SKR balances.</p>
+                    <h3>100% Server-Authoritative 1v1 &amp; SIWS Auth</h3>
+                    <p>Every 1v1 dice roll is generated cryptographically on the server (<code>crypto.randomInt</code>), every move and bear-off win is validated server-side, and wallets authenticate via <strong>Ed25519 SIWS</strong> with on-chain <strong>.skr</strong> verification.</p>
+                </div>
+                <div class="card gold-edge">
+                    <div class="card-icon">🏆</div>
+                    <h3>Round-Robin Invite Tournaments</h3>
+                    <p>Create Free or SKR Escrow leagues, invite any registered player from the full directory (automatic <strong>JOIN / REJECT</strong> popup on login), challenge opponents directly in-room, and receive automatic <strong>60% / 25% / 10%</strong> on-chain payouts.</p>
                 </div>
                 <div class="card">
-                    <div class="card-icon">💰</div>
-                    <h3>1v1 Free &amp; SKR Escrow Challenges</h3>
-                    <p>See live online players, inspect their public profiles and match records, and challenge them to a Free 1v1 match or stake <strong>5, 10, 15, 20, or Custom SKR</strong> secured on-chain by our Solana Mainnet Escrow.</p>
+                    <div class="card-icon">⚡</div>
+                    <h3>XP, +30 SKR Points &amp; Claim History</h3>
+                    <p>Earn XP after every match (+10/+5 Single, +20/+5 1v1 Free, +30/+5 1v1 Stake) with match-end XP summaries. Every 100 XP levels you up for <strong>+30 SKR Points</strong> (1 PT = 1 SKR), claimable from the Lobby for verified <strong>.skr</strong> domains with full Solscan Claim History in Profile.</p>
                 </div>
                 <div class="card">
-                    <div class="card-icon">🎲</div>
-                    <h3>Single Player Easy &amp; Hard AI</h3>
-                    <p>Practice openings and endgame bearing off anytime against Easy (Level 1–25) or Hard (Level 25–50) AI with full undo within turns and clean one-thumb mobile controls.</p>
+                    <div class="card-icon">📱</div>
+                    <h3>Multi-Wallet Connect Modal</h3>
+                    <p>Sleek Solana wallet selector supporting <strong>Seed Vault Wallet</strong>, <strong>Solflare</strong>, <strong>Phantom</strong>, and <strong>More Options</strong> (Backpack, Jupiter) with live on-device wallet detection and real Mainnet SOL &amp; SKR balances.</p>
                 </div>
                 <div class="card">
-                    <div class="card-icon">📊</div>
-                    <h3>Public Profiles &amp; Full Match History</h3>
-                    <p>Every player profile displays total Wins/Losses, Win Rate %, separate Single Player and Multiplayer records, and a filterable history of Free and SKR Staked 1v1 duels with on-chain payout hashes.</p>
+                    <div class="card-icon">🪵</div>
+                    <h3>Classic Wooden Board, Win % &amp; Crypto Ticker</h3>
+                    <p>Seamless honey-oak board with sculpted 3D pearl &amp; obsidian checkers, two-tone green legal move highlights, a real-time <strong>White vs Black Win Probability bar</strong>, and a live <strong>BTC · ETH · SOL · SKR · BNB</strong> price ticker.</p>
+                </div>
+                <div class="card">
+                    <div class="card-icon">🔊</div>
+                    <h3>Single Player AI &amp; Studio Audio</h3>
+                    <p>Practice against Easy (Level 1–25) or Hard (Level 25–50) AI with anti-farming XP validation, realistic studio dice &amp; checker sounds (including opponent rolls), Velvet Bubble UI clicks, victory fanfare, and level-up chimes.</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- Round-Robin Tournaments -->
+        <section id="tournaments">
+            <div class="sec-head">
+                <div class="sec-kicker">New Competitive Mode</div>
+                <h2 class="sec-title">How Round-Robin Tournaments Work</h2>
+            </div>
+            <div class="steps-3">
+                <div class="card">
+                    <div class="step-num">1</div>
+                    <h3>Create &amp; Invite Players</h3>
+                    <p>Pick a tournament name, Free or SKR Escrow entry fee, and a duration limit (<strong>1h – 7d</strong>), then invite players from the full searchable <strong>.skr</strong> directory. Invited players get a <strong>JOIN / REJECT</strong> popup on login.</p>
+                </div>
+                <div class="card">
+                    <div class="step-num">2</div>
+                    <h3>Play Everyone in the Room</h3>
+                    <p>Once all invited players respond (or organizer closes the room), every player challenges every other joined &amp; paid opponent once (<strong>+3 PTS</strong> per win). <strong>3 × Decline = Forfeit</strong> and deadline auto-resolution prevent stalled leagues.</p>
+                </div>
+                <div class="card gold-edge">
+                    <div class="step-num">3</div>
+                    <h3>60% / 25% / 10% Auto Payouts</h3>
+                    <p>When all matches finish (or timer expires), final Standings lock and Escrow pays automatically on-chain: <strong>60% to 1st Place</strong>, <strong>25% to 2nd Place</strong>, and <strong>10% to the Organizer</strong> (5% platform fee).</p>
+                </div>
+            </div>
+            <div class="card gold-edge" style="margin-top: 14px;">
+                <div class="list-head">
+                    <h3>🏆 Live &amp; Recent Tournaments</h3>
+                    <span style="font-size:11px; color:var(--dim); font-weight:700;">60% 1ST · 25% 2ND · 10% ORG</span>
+                </div>
+                <div id="live-tournaments-list">
+                    <div style="color:var(--dim); font-size:13px; padding:12px 0; text-align:center;">Loading live tournaments...</div>
                 </div>
             </div>
         </section>
@@ -801,7 +849,7 @@
                 <div class="card gold-edge">
                     <div class="step-num">3</div>
                     <h3>Instant 95% Winner Payout</h3>
-                    <p>When the match ends (victory, resign, or disconnect forfeit), the Escrow automatically sends <strong>95% of the total pot</strong> in SKR to the winner's wallet, retaining a <strong>5% platform fee</strong>.</p>
+                    <p>When the server validates all 15 checkers borne off (or resign/disconnect forfeit), Escrow automatically sends <strong>95% of the total pot</strong> in SKR to the winner's wallet, retaining a <strong>5% platform fee</strong>.</p>
                 </div>
             </div>
             <div class="escrow-bar">
@@ -812,6 +860,26 @@
                 <a href="https://solscan.io/account/5sfuZoUmC9wB6mHqfwznR1XzdWGmJTKRjoBbZ5Aa2VUm" target="_blank" rel="noopener" style="color:var(--gold); font-weight:800; font-size:12px;">
                     Verify on Solscan ↗
                 </a>
+            </div>
+        </section>
+
+        <!-- How to Play & Rewards Guide -->
+        <section id="howto">
+            <div class="sec-head">
+                <div class="sec-kicker">Quick Guide</div>
+                <h2 class="sec-title">How to Play &amp; Earn SKR Rewards</h2>
+            </div>
+            <div class="grid-4">
+                <div class="card">
+                    <div class="card-icon">🎯</div>
+                    <h3>Backgammon Basics</h3>
+                    <p>Move all 15 checkers around the board into your home quadrant and bear them off before your opponent. Tap any checker (dark green) to preview legal destinations (light green). Landing on a lone opponent checker sends it to the bar; rolling doubles grants 4 moves.</p>
+                </div>
+                <div class="card">
+                    <div class="card-icon">📈</div>
+                    <h3>XP, Levels &amp; SKR Claiming</h3>
+                    <p>Every <strong>100 XP</strong> advances your Level and awards <strong>+30 SKR Points</strong> (1 SKR Point = 1 SKR). Earn +10/+5 XP in Single Player, +20/+5 XP in 1v1 Free, and +30/+5 XP in 1v1 Stake. Claim SKR anytime from the Lobby with a verified <strong>.skr</strong> domain.</p>
+                </div>
             </div>
         </section>
 
@@ -866,12 +934,43 @@
 
             async function loadLiveTelemetry() {
                 try {
-                    const [onlineRes, lbRes, ovRes, escrowRes] = await Promise.allSettled([
+                    const [onlineRes, lbRes, ovRes, escrowRes, trnRes] = await Promise.allSettled([
                         fetch('/online-players', { cache: 'no-store' }).then(r => r.json()),
                         fetch('/leaderboard', { cache: 'no-store' }).then(r => r.json()),
                         fetch('/api/multiplayer/overview', { cache: 'no-store' }).then(r => r.json()),
-                        fetch('/escrow-info', { cache: 'no-store' }).then(r => r.json())
+                        fetch('/escrow-info', { cache: 'no-store' }).then(r => r.json()),
+                        fetch('/api/tournaments', { cache: 'no-store' }).then(r => r.json())
                     ]);
+
+                if (trnRes.status === 'fulfilled' && trnRes.value && Array.isArray(trnRes.value.tournaments)) {
+                    const tList = trnRes.value.tournaments.slice(0, 6);
+                    const tEl = document.getElementById('live-tournaments-list');
+                    if (tEl) {
+                        if (tList.length === 0) {
+                            tEl.innerHTML = '<div style="color:var(--dim);font-size:13px;padding:12px 0;text-align:center;">No active tournaments yet — create one right inside the Play24 Backgammon app!</div>';
+                        } else {
+                            tEl.innerHTML = tList.map((t) => {
+                                const isStaked = Number(t.entryFeeSkr || 0) > 0;
+                                const statusLabel = t.status === 'open'
+                                    ? `OPEN (${(t.players || []).length} joined)`
+                                    : (t.status === 'in_progress'
+                                        ? `LIVE (${t.completedMatches || 0}/${t.totalMatches || 0})`
+                                        : `🏆 ${esc(t.firstPlace?.name || 'Completed')}`);
+                                const badge = isStaked
+                                    ? `<span class="tag-stake">POT ${esc(t.totalPotSkr || t.projectedPotSkr || 0)} SKR</span>`
+                                    : `<span class="tag-free">FREE LEAGUE</span>`;
+                                return `
+                                    <div class="list-row">
+                                        <div style="min-width:0;">
+                                            <strong style="color:var(--text);">${esc(t.name)}</strong>
+                                            <span style="color:var(--dim);font-size:11.5px;margin-left:6px;">by ${esc(t.creatorName)} · ${statusLabel}</span>
+                                        </div>
+                                        <div style="flex-shrink:0;">${badge}</div>
+                                    </div>`;
+                            }).join('');
+                        }
+                    }
+                }
 
                 if (onlineRes.status === 'fulfilled' && onlineRes.value) {
                     const cnt = onlineRes.value.count || 0;
