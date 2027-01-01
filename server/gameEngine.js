@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 
 const PLAYER_WHITE = 1; // 'white' — moves 23 -> 0, bears off at -1, home 0..5
-const PLAYER_RED = 2;   // 'red'   — moves 0 -> 23, bears off at -1, home 18..23
+const PLAYER_RED = -1;   // 'red'   — moves 0 -> 23, bears off at -1, home 18..23
 
 function colorNameToNum(color) {
     return color === 'white' ? PLAYER_WHITE : PLAYER_RED;
