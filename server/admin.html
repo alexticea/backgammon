@@ -428,6 +428,7 @@
             </div>
             <div class="top-actions">
                 <span class="pill-live"><span class="dot"></span> <span id="onlineBadge">0 ONLINE</span></span>
+                <button class="btn" id="syncSkrBtn" onclick="syncSkrDomains()">🔄 Sync .skr</button>
                 <button class="btn" onclick="loadData()">↻ Refresh</button>
                 <button class="btn btn-gold" onclick="exportCsv()">⬇ Export CSV</button>
                 <a class="btn" href="/">← Site</a>
@@ -747,6 +748,39 @@
                 <td class="num c-green">+${fmtNum(c.amountSkr)} SKR</td>
                 <td><a class="wallet-mono" style="color:var(--gold)" href="https://solscan.io/tx/${c.signature}" target="_blank" rel="noopener">${shortAddr(c.signature)} ↗</a></td>
             </tr>`).join('');
+        }
+
+        async function syncSkrDomains() {
+            const btn = document.getElementById('syncSkrBtn');
+            if (!btn || btn.disabled) return;
+            const origText = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = '⏳ Se verifică .skr...';
+            document.getElementById('lastUpdated').textContent = 'Se scanează on-chain toate conturile fără .skr (poate dura 10–30s)...';
+
+            const headers = {};
+            const key = getAdminKey();
+            if (key) headers['x-admin-key'] = key;
+
+            try {
+                const res = await fetch('/api/admin/sync-skr-domains', { method: 'POST', headers });
+                const data = await res.json();
+                if (!res.ok || data.ok === false) {
+                    throw new Error(data.error || 'Eroare sync .skr');
+                }
+                await loadData();
+                if (data.alreadyRunning) {
+                    document.getElementById('lastUpdated').textContent = '⏳ Sync .skr rulează deja pe server — încearcă Refresh peste câteva secunde.';
+                } else {
+                    document.getElementById('lastUpdated').textContent =
+                        `✅ Sync .skr complet: ${data.updated || 0} conturi actualizate la .skr din ${data.scanned || 0} verificate (${data.alreadySkr || 0} aveau deja .skr).`;
+                }
+            } catch (err) {
+                document.getElementById('lastUpdated').textContent = 'Eroare Sync .skr: ' + err.message;
+            } finally {
+                btn.disabled = false;
+                btn.textContent = origText;
+            }
         }
 
         function exportCsv() {

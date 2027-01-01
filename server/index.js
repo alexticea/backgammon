@@ -967,8 +967,8 @@ const emitProfileUpdate = (targetSocketId, user, statRes = null) => {
 const updateUserProfile = async (wallet, name, avatar) => {
     if (dbType === 'mongo') {
         const updates = {};
-        if (name !== undefined) updates.name = name;
-        if (avatar !== undefined) updates.avatar = avatar;
+        if (name !== undefined && name !== null) updates.name = name;
+        if (avatar !== undefined && avatar !== null) updates.avatar = avatar;
 
         if (Object.keys(updates).length > 0) {
             await User.updateOne({ wallet }, updates);
@@ -976,13 +976,135 @@ const updateUserProfile = async (wallet, name, avatar) => {
         }
     } else {
         const updates = {};
-        if (name !== undefined) updates.name = name;
-        if (avatar !== undefined) updates.avatar = avatar;
+        if (name !== undefined && name !== null) updates.name = name;
+        if (avatar !== undefined && avatar !== null) updates.avatar = avatar;
 
         if (Object.keys(updates).length > 0) {
             db.get('users').find({ wallet }).assign(updates).write();
             console.log(`[SERVER-LOWDB] Profile updated for ${wallet}`);
         }
+    }
+};
+
+const applyVerifiedSkrDomainToDb = async (wallet, skrDomain) => {
+    if (!wallet || !hasVerifiedSkrDomain(skrDomain)) return;
+    await updateUserProfile(wallet, skrDomain);
+    if (dbType === 'mongo') {
+        try {
+            if (MatchHistory) {
+                await Promise.all([
+                    MatchHistory.updateMany({ winnerWallet: wallet }, { $set: { winnerName: skrDomain } }),
+                    MatchHistory.updateMany({ loserWallet: wallet }, { $set: { loserName: skrDomain } })
+                ]);
+            }
+            if (ClaimRecord) {
+                await ClaimRecord.updateMany({ wallet }, { $set: { name: skrDomain } });
+            }
+        } catch (err) {
+            console.warn(`[ANS-SKR] History/Claim name backfill warning for ${wallet}:`, err.message);
+        }
+    }
+    const activeSid = onlineWallets.get(wallet);
+    if (activeSid) {
+        const presence = onlineUsersMap.get(activeSid);
+        if (presence) {
+            presence.name = skrDomain;
+            onlineUsersMap.set(activeSid, presence);
+        }
+        try {
+            const refreshedUser = await getUser(wallet);
+            emitProfileUpdate(activeSid, refreshedUser, null);
+        } catch (e) { }
+    }
+};
+
+let skrBulkSyncRunning = false;
+let lastSkrBulkSyncResult = null;
+
+const syncAllUsersSkrDomains = async ({ forceRefresh = false } = {}) => {
+    if (skrBulkSyncRunning) {
+        return { ok: true, alreadyRunning: true, lastResult: lastSkrBulkSyncResult };
+    }
+    skrBulkSyncRunning = true;
+    const startedAt = Date.now();
+    let totalUsers = 0;
+    let alreadySkr = 0;
+    let scanned = 0;
+    let updated = 0;
+    let unchanged = 0;
+    let errors = 0;
+    const updatedList = [];
+
+    try {
+        let allUsers = [];
+        if (dbType === 'mongo' && User) {
+            allUsers = await User.find({
+                wallet: { $exists: true, $ne: null, $not: /^Guest/ }
+            }).select('wallet name').lean();
+        } else if (db) {
+            allUsers = (db.get('users').value() || []).filter(u => u.wallet && !u.wallet.startsWith('Guest'));
+        }
+
+        totalUsers = allUsers.length;
+        const candidates = [];
+        for (const u of allUsers) {
+            if (hasVerifiedSkrDomain(u.name)) {
+                alreadySkr++;
+            } else {
+                candidates.push(u);
+            }
+        }
+
+        console.log(`[SKR-SYNC] Starting bulk .skr sync: ${candidates.length} non-.skr users out of ${totalUsers} total (${alreadySkr} already .skr).`);
+
+        for (let i = 0; i < candidates.length; i++) {
+            const u = candidates[i];
+            scanned++;
+            const res = await resolveVerifiedSkrDomainOnServer(u.wallet, forceRefresh);
+            if (res.ok && res.domain) {
+                await applyVerifiedSkrDomainToDb(u.wallet, res.domain);
+                updated++;
+                updatedList.push({
+                    wallet: u.wallet,
+                    oldName: u.name || formatShortWallet(u.wallet),
+                    newName: res.domain
+                });
+                console.log(`[SKR-SYNC] Updated ${u.wallet}: "${u.name || ''}" -> "${res.domain}"`);
+            } else if (!res.ok) {
+                errors++;
+            } else {
+                unchanged++;
+            }
+
+            // Gentle throttle between RPC calls to avoid Solana public RPC 429 limits
+            if (i < candidates.length - 1) {
+                await new Promise(r => setTimeout(r, 350));
+            }
+        }
+
+        if (updated > 0) {
+            broadcastOnlinePlayers();
+        }
+
+        lastSkrBulkSyncResult = {
+            ok: true,
+            totalUsers,
+            alreadySkr,
+            scanned,
+            updated,
+            unchanged,
+            errors,
+            updatedList,
+            durationMs: Date.now() - startedAt,
+            completedAt: Date.now()
+        };
+        console.log(`[SKR-SYNC] Completed in ${lastSkrBulkSyncResult.durationMs}ms: updated=${updated}, unchanged=${unchanged}, errors=${errors}.`);
+        return lastSkrBulkSyncResult;
+    } catch (err) {
+        console.error('[SKR-SYNC] Bulk sync error:', err.message);
+        return { ok: false, error: err.message, scanned, updated, unchanged, errors, updatedList };
+    } finally {
+        skrBulkSyncRunning = false;
     }
 };
 
@@ -1228,7 +1350,7 @@ app.get('/api/admin/overview', async (req, res) => {
         if (dbType === 'mongo' && User) {
             rawUsers = await User.find({
                 wallet: { $exists: true, $ne: null, $not: /^Guest/ }
-            }).select('wallet name level wins losses xp').sort({ xp: -1, wins: -1 }).lean();
+            }).select('-avatar').sort({ xp: -1, wins: -1 }).lean();
 
             if (ClaimRecord) {
                 const allClaims = await ClaimRecord.find({}).sort({ createdAt: -1 }).lean();
@@ -1345,6 +1467,24 @@ app.get('/api/admin/overview', async (req, res) => {
     }
 });
 
+app.post('/api/admin/sync-skr-domains', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const requiredKey = (process.env.ADMIN_KEY || '').trim();
+    if (requiredKey) {
+        const provided = String(req.headers['x-admin-key'] || req.query.key || '').trim();
+        if (provided !== requiredKey) {
+            return res.status(401).json({ error: 'Unauthorized', requiresKey: true });
+        }
+    }
+    try {
+        const result = await syncAllUsersSkrDomains({ forceRefresh: true });
+        res.json(result);
+    } catch (err) {
+        console.error('[ADMIN] Sync .skr error:', err);
+        res.status(500).json({ ok: false, error: err.message || 'Failed to sync .skr domains.' });
+    }
+});
+
 app.get('/api/escrow/matches', async (req, res) => {
     try {
         if (dbType === 'mongo' && StakeMatch) {
@@ -1436,7 +1576,7 @@ app.get('/api/users/directory', async (req, res) => {
         if (dbType === 'mongo' && User) {
             rawUsers = await User.find({
                 wallet: { $exists: true, $ne: null, $not: /^Guest/ }
-            }).select('wallet name level wins losses xp').sort({ xp: -1, wins: -1 }).lean();
+            }).select('-avatar').sort({ xp: -1, wins: -1 }).lean();
         } else {
             rawUsers = (db.get('users').value() || []).filter(u => u.wallet && !u.wallet.startsWith('Guest'));
         }
@@ -2226,10 +2366,13 @@ io.on('connection', (socket) => {
         if (clientUserData.wallet && !clientUserData.wallet.startsWith('Guest')) {
             user = await getUser(clientUserData.wallet); // Async Get/Create
 
-            // Sync Name if different
-            if (clientUserData.name && clientUserData.name !== user.name) {
-                await updateUserProfile(clientUserData.wallet, clientUserData.name, null);
-                user.name = clientUserData.name;
+            // Resolve authoritative .skr domain on-chain — never overwrite DB name with arbitrary client names
+            if (!hasVerifiedSkrDomain(user.name)) {
+                const skrRes = await resolveVerifiedSkrDomainOnServer(clientUserData.wallet, false);
+                if (skrRes.ok && skrRes.domain) {
+                    await applyVerifiedSkrDomainToDb(clientUserData.wallet, skrRes.domain);
+                    user.name = skrRes.domain;
+                }
             }
         } else {
             // Guest
@@ -2238,6 +2381,9 @@ io.on('connection', (socket) => {
 
         const userData = {
             ...clientUserData,
+            name: (clientUserData.wallet && !clientUserData.wallet.startsWith('Guest'))
+                ? (user.name || formatShortWallet(clientUserData.wallet))
+                : clientUserData.name,
             level: user.level,
             stats: { wins: user.wins || 0, losses: user.losses || 0, xp: user.xp || 0 }
         };
@@ -2656,9 +2802,18 @@ io.on('connection', (socket) => {
                 const allowedAvatar = (isAuthenticated && typeof avatar === 'string' && avatar.length <= 65000) ? avatar : undefined;
 
                 if (allowedName !== undefined || allowedAvatar !== undefined) {
-                    await updateUserProfile(wallet, allowedName, allowedAvatar);
-                    if (allowedName) user.name = allowedName;
-                    if (allowedAvatar) user.avatar = allowedAvatar;
+                    if (allowedName && hasVerifiedSkrDomain(allowedName)) {
+                        await applyVerifiedSkrDomainToDb(wallet, allowedName);
+                        user.name = allowedName;
+                        if (allowedAvatar !== undefined) {
+                            await updateUserProfile(wallet, undefined, allowedAvatar);
+                            user.avatar = allowedAvatar;
+                        }
+                    } else {
+                        await updateUserProfile(wallet, allowedName, allowedAvatar);
+                        if (allowedName) user.name = allowedName;
+                        if (allowedAvatar) user.avatar = allowedAvatar;
+                    }
                 }
 
                 // AGGRESSIVE: Clear any existing lobbies for this wallet (e.g. from a past stale connection)
@@ -3597,6 +3752,8 @@ const PORT = 3001;
 server.listen(PORT, () => {
     console.log(`SERVER RUNNING on port ${PORT}`);
     setTimeout(() => loadTournamentsFromDb(), 2000);
+    // Automatically replace legacy v1 custom nicknames with verified on-chain .skr domains
+    setTimeout(() => syncAllUsersSkrDomains({ forceRefresh: false }).catch(() => {}), 8000);
 
     // Periodically broadcast online count & players to keep everyone in sync
     setInterval(() => {
