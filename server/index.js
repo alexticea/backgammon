@@ -10,9 +10,11 @@ try {
 const express = require('express');
 const http = require('http');
 const path = require('path');
+const crypto = require('crypto');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const mongoose = require('mongoose');
+const gameEngine = require('./gameEngine');
 const { Connection, Keypair, PublicKey, Transaction, clusterApiUrl } = require('@solana/web3.js');
 const {
     getAssociatedTokenAddress,
@@ -238,6 +240,205 @@ if (process.env.ESCROW_PRIVATE_KEY) {
 const usedDepositSignatures = new Set();
 const pendingInvites = new Map(); // `${fromWallet}->${targetWallet}` -> { stakeSkr, createdAt }
 const pendingStakeRooms = {};     // roomId -> { roomId, stakeSkr, totalPotSkr, feeSkr, payoutSkr, escrowWallet, players, timeout }
+
+// --- CRYPTOGRAPHIC AUTH (SIWS Ed25519 + HMAC SESSION TOKENS) & ON-CHAIN .SKR VERIFICATION ---
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const AUTH_NONCE_TTL_MS = 10 * 60 * 1000;         // 10 minutes
+const SKR_DOMAIN_CACHE_TTL_MS = 10 * 60 * 1000;   // 10 minutes
+const SINGLE_PLAYER_MIN_DURATION_MS = 45 * 1000;  // 45s minimum realistic Backgammon match
+const SINGLE_PLAYER_DAILY_XP_CAP = 300;           // Max 300 XP / 24h from Single Player
+
+const authNonces = new Map();          // nonce -> createdAt
+const skrDomainCache = new Map();      // wallet -> { domain, ts }
+const activeSingleSessions = new Map();// wallet -> { sessionId, startedAt, difficulty }
+const dailySingleXpTracker = new Map();// wallet -> { windowStart, xp }
+
+const AUTH_SESSION_SECRET = (() => {
+    if (process.env.AUTH_SECRET && process.env.AUTH_SECRET.trim().length >= 16) {
+        return crypto.createHash('sha256').update(process.env.AUTH_SECRET.trim()).digest();
+    }
+    if (process.env.ESCROW_PRIVATE_KEY && process.env.ESCROW_PRIVATE_KEY.trim().length > 0) {
+        return crypto.createHmac('sha256', 'play24-backgammon-session-v1')
+            .update(process.env.ESCROW_PRIVATE_KEY.trim())
+            .digest();
+    }
+    console.warn('[SECURITY] AUTH_SECRET & ESCROW_PRIVATE_KEY not set — using ephemeral session secret.');
+    return crypto.randomBytes(32);
+})();
+
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+function verifySolanaEd25519(walletBase58, messageBuf, signatureBuf) {
+    try {
+        const pubkeyBytes = Buffer.from(new PublicKey(walletBase58).toBytes());
+        if (pubkeyBytes.length !== 32 || !Buffer.isBuffer(messageBuf) || !Buffer.isBuffer(signatureBuf) || signatureBuf.length !== 64) {
+            return false;
+        }
+        const spkiDer = Buffer.concat([ED25519_SPKI_PREFIX, pubkeyBytes]);
+        const pubKeyObj = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+        return crypto.verify(null, messageBuf, pubKeyObj, signatureBuf);
+    } catch (e) {
+        return false;
+    }
+}
+
+function issueSessionToken(wallet) {
+    const now = Date.now();
+    const payloadB64 = Buffer.from(JSON.stringify({
+        w: wallet,
+        iat: now,
+        exp: now + SESSION_TTL_MS
+    }), 'utf8').toString('base64url');
+    const sigB64 = crypto.createHmac('sha256', AUTH_SESSION_SECRET).update(payloadB64).digest('base64url');
+    return `${payloadB64}.${sigB64}`;
+}
+
+function verifySessionToken(token) {
+    if (!token || typeof token !== 'string') return null;
+    const parts = token.trim().split('.');
+    if (parts.length !== 2) return null;
+    const [payloadB64, sigB64] = parts;
+    const expectedSig = crypto.createHmac('sha256', AUTH_SESSION_SECRET).update(payloadB64).digest('base64url');
+    const a = Buffer.from(sigB64);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    try {
+        const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+        if (!parsed || typeof parsed.w !== 'string' || !parsed.exp || Date.now() > parsed.exp) {
+            return null;
+        }
+        return parsed.w;
+    } catch (e) {
+        return null;
+    }
+}
+
+function extractBearerToken(req) {
+    const authHeader = String(req.headers?.authorization || '');
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+        return authHeader.slice(7).trim();
+    }
+    if (req.body && typeof req.body.token === 'string') {
+        return req.body.token.trim();
+    }
+    return '';
+}
+
+async function resolveVerifiedSkrDomainOnServer(wallet, forceRefresh = false) {
+    if (!wallet || wallet.startsWith('Guest')) return { ok: true, domain: null };
+    const cached = skrDomainCache.get(wallet);
+    if (!forceRefresh && cached && (Date.now() - cached.ts) < SKR_DOMAIN_CACHE_TTL_MS) {
+        return { ok: true, domain: cached.domain };
+    }
+    try {
+        const data = await fetchJsonWithTimeout(`https://api.tld.house/v1/reverse-lookup/skr/${encodeURIComponent(wallet)}`, 5000);
+        const domain = (data && typeof data.domain === 'string' && data.domain.trim().toLowerCase().endsWith('.skr'))
+            ? data.domain.trim()
+            : null;
+        skrDomainCache.set(wallet, { domain, ts: Date.now() });
+        return { ok: true, domain };
+    } catch (e) {
+        return { ok: false, domain: null };
+    }
+}
+
+// Cleanup expired auth nonces periodically
+setInterval(() => {
+    const cutoff = Date.now() - AUTH_NONCE_TTL_MS;
+    for (const [n, ts] of authNonces.entries()) {
+        if (ts < cutoff) authNonces.delete(n);
+    }
+}, 5 * 60 * 1000);
+
+app.get('/api/auth/nonce', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const nonce = crypto.randomBytes(16).toString('hex');
+    authNonces.set(nonce, Date.now());
+    res.json({ nonce, issuedAt: new Date().toISOString() });
+});
+
+app.post('/api/auth/verify', async (req, res) => {
+    try {
+        const wallet = typeof req.body?.wallet === 'string' ? req.body.wallet.trim() : '';
+        const signedMessageB64 = typeof req.body?.signedMessage === 'string' ? req.body.signedMessage.trim() : '';
+        const signatureRaw = typeof req.body?.signature === 'string' ? req.body.signature.trim() : '';
+
+        if (!wallet || wallet.startsWith('Guest') || !signedMessageB64 || !signatureRaw) {
+            return res.status(400).json({ error: 'Missing wallet signature credentials.' });
+        }
+
+        try {
+            new PublicKey(wallet);
+        } catch (e) {
+            return res.status(400).json({ error: 'Invalid Solana wallet address.' });
+        }
+
+        const messageBuf = Buffer.from(signedMessageB64, 'base64');
+        let signatureBuf = Buffer.from(signatureRaw, 'base64');
+        if (signatureBuf.length !== 64) {
+            try {
+                signatureBuf = Buffer.from(bs58.decode(signatureRaw));
+            } catch (e) { }
+        }
+
+        if (!verifySolanaEd25519(wallet, messageBuf, signatureBuf)) {
+            console.warn(`[SECURITY] Failed Ed25519 SIWS signature check for ${wallet}`);
+            return res.status(401).json({ error: 'Invalid wallet signature.' });
+        }
+
+        // Verify signed message belongs to Play24 Backgammon & check nonce / freshness
+        const msgText = messageBuf.toString('utf8');
+        const mentionsApp = msgText.includes('backgammon.play24.ro') || msgText.includes('BackgammonSolana');
+        if (!mentionsApp) {
+            return res.status(401).json({ error: 'Signed message does not match BackgammonSolana domain.' });
+        }
+
+        const nonceMatch = msgText.match(/Nonce:\s*([a-f0-9]{16,64})/i);
+        if (nonceMatch) {
+            const nonceVal = nonceMatch[1].toLowerCase();
+            const createdAt = authNonces.get(nonceVal);
+            if (!createdAt || (Date.now() - createdAt) > AUTH_NONCE_TTL_MS) {
+                return res.status(401).json({ error: 'Sign-in challenge expired. Please try connecting again.' });
+            }
+            authNonces.delete(nonceVal); // Single-use anti-replay
+        } else {
+            const issuedMatch = msgText.match(/Issued At:\s*([^\r\n]+)/i);
+            if (issuedMatch) {
+                const issuedMs = Date.parse(issuedMatch[1].trim());
+                if (!Number.isFinite(issuedMs) || Math.abs(Date.now() - issuedMs) > 15 * 60 * 1000) {
+                    return res.status(401).json({ error: 'Sign-in timestamp expired.' });
+                }
+            }
+        }
+
+        // Verify .skr domain directly on-chain from server
+        const user = await getUser(wallet);
+        const skrLookup = await resolveVerifiedSkrDomainOnServer(wallet, true);
+        let verifiedName = user.name || '';
+        if (skrLookup.ok && skrLookup.domain) {
+            verifiedName = skrLookup.domain;
+            if (user.name !== skrLookup.domain) {
+                await updateUserProfile(wallet, skrLookup.domain, null);
+                user.name = skrLookup.domain;
+            }
+        }
+
+        const token = issueSessionToken(wallet);
+        console.log(`[AUTH] Cryptographically verified ${wallet}${verifiedName ? ` (${verifiedName})` : ''}`);
+
+        return res.json({
+            ok: true,
+            wallet,
+            token,
+            name: verifiedName,
+            skrDomain: skrLookup.domain || (hasVerifiedSkrDomain(verifiedName) ? verifiedName : null),
+            stats: formatUserStats(user)
+        });
+    } catch (err) {
+        console.error('[AUTH] Verification error:', err);
+        return res.status(500).json({ error: 'Authentication verification failed.' });
+    }
+});
 
 const roundSkr = (val) => Math.round(Number(val) * 10000) / 10000;
 
@@ -777,6 +978,17 @@ app.post('/api/claim-skr-points', async (req, res) => {
     } catch (e) {
         return res.status(400).json({ error: 'Invalid Solana wallet address.' });
     }
+
+    // Require cryptographically verified wallet session token matching the claiming wallet
+    const authToken = extractBearerToken(req);
+    const verifiedWallet = verifySessionToken(authToken);
+    if (!verifiedWallet || verifiedWallet !== wallet) {
+        return res.status(401).json({
+            error: 'Sesiune expirată sau neautentificată. Te rugăm să te reconectezi cu portofelul pentru a face CLAIM!',
+            requiresReconnect: true
+        });
+    }
+
     if (!escrowKeyPair) {
         return res.status(503).json({ error: 'Reward payout wallet is not configured yet.' });
     }
@@ -789,11 +1001,22 @@ app.post('/api/claim-skr-points', async (req, res) => {
     let userName = '';
 
     try {
-        // Ensure retroactive SKR points are synced and verify .skr domain requirement in DB
+        // Verify .skr domain ownership directly on-chain from server (DB fallback only if TLD API is unreachable)
         const dbUser = await getUser(wallet);
-        if (!hasVerifiedSkrDomain(dbUser?.name)) {
+        const skrCheck = await resolveVerifiedSkrDomainOnServer(wallet, true);
+        let verifiedSkrName = null;
+        if (skrCheck.ok) {
+            verifiedSkrName = skrCheck.domain;
+            if (verifiedSkrName && dbUser?.name !== verifiedSkrName) {
+                await updateUserProfile(wallet, verifiedSkrName, null);
+            }
+        } else if (hasVerifiedSkrDomain(dbUser?.name)) {
+            verifiedSkrName = dbUser.name;
+        }
+
+        if (!hasVerifiedSkrDomain(verifiedSkrName)) {
             return res.status(403).json({
-                error: 'Pentru a face CLAIM trebuie să te loghezi cu domeniul tău nume.skr!',
+                error: 'Pentru a face CLAIM trebuie să ai domeniul tău nume.skr pe acest portofel!',
                 requiresSkrDomain: true
             });
         }
@@ -1488,6 +1711,7 @@ io.on('connection', (socket) => {
         }
         onlineUsersMap.delete(socket.id);
         socket.wallet = null;
+        socket.authenticated = false;
         clearLobby(socket.id, null);
         broadcastOnlinePlayers();
     });
@@ -1526,18 +1750,22 @@ io.on('connection', (socket) => {
 
                     socket.join(rid);
 
-                    // Notify Opponent
+                    // Notify Opponent that player reconnected (server sends authoritative state directly!)
                     const otherPlayerSocketId = game.players.find(id => id !== newSocketId);
                     if (otherPlayerSocketId) {
                         io.to(otherPlayerSocketId).emit('game_update', { type: 'opponent_reconnected', payload: {} });
-                        io.to(otherPlayerSocketId).emit('request_state_sync', {});
                     }
 
-                    // Emit Rejoin Success
+                    // Emit Rejoin Success with authoritative server game state
                     socket.emit('rejoin_success', {
                         roomId: rid,
                         color: myData.color,
-                        players: game.playerData
+                        players: game.playerData,
+                        stakeSkr: game.stakeSkr || 0,
+                        totalPotSkr: game.totalPotSkr || 0,
+                        feeSkr: game.feeSkr || 0,
+                        winnerPayoutSkr: game.payoutSkr || 0,
+                        gameState: game.engine ? gameEngine.serializeGameState(game.engine) : null
                     });
 
                     break;
@@ -1605,8 +1833,7 @@ io.on('connection', (socket) => {
                     [opponent.socketId]: { ...opponent.userData, color: 'white' },
                     [socket.id]: { ...userData, color: 'red' }
                 },
-                board: null,
-                turn: null
+                engine: gameEngine.createInitialGameState()
             };
 
             io.to(opponent.socketId).emit('match_found', {
@@ -1690,7 +1917,8 @@ io.on('connection', (socket) => {
                 playerData: {
                     [hostSocketId]: { ...hostData, color: 'white' },
                     [socket.id]: { ...userData, color: 'red' }
-                }
+                },
+                engine: gameEngine.createInitialGameState()
             };
 
             io.to(hostSocketId).emit('match_found', {
@@ -1712,18 +1940,162 @@ io.on('connection', (socket) => {
         }
     });
 
-    // 2. GAME EVENTS
+    // 2. SERVER-AUTHORITATIVE 1v1 GAME ENGINE (CRYPTOGRAPHIC DICE + VALIDATED MOVES + AUTO WIN SETTLEMENT)
     const RESIGN_MIN_DURATION_MS = 3 * 60 * 1000; // 3 minutes threshold for winner XP on resign
 
-    socket.on('game_event', async ({ roomId, type, payload }) => {
+    const getSocketGameAndColor = (roomId) => {
+        const game = games[roomId];
+        if (!game || !game.engine) return null;
+        if (!game.players.includes(socket.id) || !game.playerData[socket.id]) return null;
+        const playerColor = gameEngine.colorNameToNum(game.playerData[socket.id].color);
+        return { game, playerColor };
+    };
+
+    const completeServerValidatedWin = async (roomId, game, winnerColor) => {
+        const winnerColorName = gameEngine.colorNumToName(winnerColor);
+        const winnerSocketId = game.players.find(pid => game.playerData[pid]?.color === winnerColorName);
+        const loserSocketId = game.players.find(pid => pid !== winnerSocketId);
+        if (!winnerSocketId || !loserSocketId) return;
+
+        const wData = game.playerData[winnerSocketId];
+        const lData = game.playerData[loserSocketId];
+
+        io.to(roomId).emit('server_game_over', {
+            roomId,
+            winnerColor,
+            winnerWallet: wData?.wallet || null,
+            reason: 'win'
+        });
+
+        if (wData && lData) {
+            const multiMode = Number(game.stakeSkr || 0) > 0 ? 'multi_stake' : 'multi_free';
+            if (wData.wallet && !wData.wallet.startsWith('Guest')) {
+                const wRes = await updateStats(wData.wallet, 'win', multiMode);
+                const updatedW = await getUser(wData.wallet);
+                emitProfileUpdate(winnerSocketId, updatedW, wRes);
+            }
+            if (lData.wallet && !lData.wallet.startsWith('Guest')) {
+                const lRes = await updateStats(lData.wallet, 'loss', multiMode);
+                const updatedL = await getUser(lData.wallet);
+                emitProfileUpdate(loserSocketId, updatedL, lRes);
+            }
+            await recordMultiplayerMatch({
+                game,
+                winnerData: wData,
+                loserData: lData,
+                reason: 'win'
+            });
+        }
+        await settleStakedMatch(game, winnerSocketId, 'win');
+        delete games[roomId];
+        broadcastOnlinePlayers();
+    };
+
+    socket.on('opening_roll_request', ({ roomId } = {}) => {
+        const ctx = getSocketGameAndColor(roomId);
+        if (!ctx) return;
+        const { game, playerColor } = ctx;
+        const res = gameEngine.handleOpeningRoll(game.engine, playerColor);
+        if (!res.ok) {
+            socket.emit('move_rejected', { roomId, reason: res.error, state: gameEngine.serializeGameState(game.engine) });
+            return;
+        }
+        io.to(roomId).emit('server_opening_roll', {
+            roomId,
+            rollerColor: res.rollerColor,
+            die: res.die,
+            openingRolls: res.openingRolls,
+            resolved: res.resolved,
+            tie: res.tie,
+            winnerColor: res.winnerColor
+        });
+    });
+
+    socket.on('roll_dice_request', ({ roomId } = {}) => {
+        const ctx = getSocketGameAndColor(roomId);
+        if (!ctx) return;
+        const { game, playerColor } = ctx;
+        const res = gameEngine.handleDiceRoll(game.engine, playerColor);
+        if (!res.ok) {
+            socket.emit('move_rejected', { roomId, reason: res.error, state: gameEngine.serializeGameState(game.engine) });
+            return;
+        }
+        io.to(roomId).emit('server_dice_rolled', {
+            roomId,
+            rollerColor: res.rollerColor,
+            dice: res.dice,
+            visualDice: res.visualDice,
+            canMove: res.canMove
+        });
+    });
+
+    socket.on('make_move_request', async ({ roomId, from, to } = {}) => {
+        const ctx = getSocketGameAndColor(roomId);
+        if (!ctx) return;
+        const { game, playerColor } = ctx;
+        const res = gameEngine.handleMove(game.engine, playerColor, from, to);
+        if (!res.ok) {
+            console.warn(`[SECURITY] Rejected illegal move in ${roomId} from ${socket.wallet || socket.id}: ${from} -> ${to} (${res.error})`);
+            socket.emit('move_rejected', { roomId, reason: res.error, state: gameEngine.serializeGameState(game.engine) });
+            return;
+        }
+        io.to(roomId).emit('server_state_update', {
+            roomId,
+            movedBy: playerColor,
+            dieUsed: res.dieUsed,
+            hit: res.hit,
+            borneOff: res.borneOff,
+            canMoveNext: res.canMoveNext,
+            state: gameEngine.serializeGameState(game.engine)
+        });
+        if (res.winnerColor) {
+            await completeServerValidatedWin(roomId, game, res.winnerColor);
+        }
+    });
+
+    socket.on('undo_move_request', ({ roomId } = {}) => {
+        const ctx = getSocketGameAndColor(roomId);
+        if (!ctx) return;
+        const { game, playerColor } = ctx;
+        const res = gameEngine.handleUndo(game.engine, playerColor);
+        if (!res.ok) {
+            socket.emit('move_rejected', { roomId, reason: res.error, state: gameEngine.serializeGameState(game.engine) });
+            return;
+        }
+        io.to(roomId).emit('server_state_update', {
+            roomId,
+            movedBy: playerColor,
+            undone: true,
+            canMoveNext: res.canMoveNext,
+            state: gameEngine.serializeGameState(game.engine)
+        });
+    });
+
+    socket.on('end_turn_request', ({ roomId } = {}) => {
+        const ctx = getSocketGameAndColor(roomId);
+        if (!ctx) return;
+        const { game, playerColor } = ctx;
+        const res = gameEngine.handleEndTurn(game.engine, playerColor);
+        if (!res.ok) {
+            socket.emit('move_rejected', { roomId, reason: res.error, state: gameEngine.serializeGameState(game.engine) });
+            return;
+        }
+        io.to(roomId).emit('server_turn_changed', {
+            roomId,
+            nextTurnColor: res.nextTurnColor,
+            state: gameEngine.serializeGameState(game.engine)
+        });
+    });
+
+    // Only resign is accepted via game_event; all forged client roll/move/state_update events are dropped!
+    socket.on('game_event', async ({ roomId, type, payload } = {}) => {
         if (type !== 'resign') {
-            socket.to(roomId).emit('game_update', { type, payload });
+            console.warn(`[SECURITY] Dropped forged client game_event '${type}' from ${socket.wallet || socket.id}`);
             return;
         }
 
         const game = games[roomId];
-        if (!game) {
-            socket.to(roomId).emit('game_update', { type, payload });
+        if (!game || !game.players.includes(socket.id)) {
             return;
         }
 
@@ -1732,7 +2104,7 @@ io.on('connection', (socket) => {
         const resignReason = winnerGetsXp ? 'resign_after_3m' : 'resign_early';
 
         socket.to(roomId).emit('game_update', {
-            type,
+            type: 'resign',
             payload: {
                 ...(payload || {}),
                 elapsedSec: Math.floor(elapsedMs / 1000),
@@ -1778,80 +2150,47 @@ io.on('connection', (socket) => {
         broadcastOnlinePlayers();
     });
 
-    // 3. SYNC
-    socket.on('sync_state', ({ roomId, state }) => {
-        if (roomId && state) {
-            socket.to(roomId).emit('sync_state_received', state);
-        }
+    // 3. SYNC (Disabled — server is single authoritative source of truth)
+    socket.on('sync_state', () => {
+        console.warn(`[SECURITY] Ignored client sync_state from ${socket.wallet || socket.id}`);
     });
 
     // 4. CHAT
     socket.on('chat_message', ({ roomId, message, sender }) => {
-        socket.to(roomId).emit('chat_message', { sender, text: message });
-    });
-
-    // 5. WITHDRAW
-    socket.on('request_withdraw', ({ wallet, amount }) => {
-        setTimeout(() => {
-            const mockSignature = "5KiW...WithdrawSig..." + Date.now();
-            socket.emit('withdraw_success', { amount, signature: mockSignature });
-        }, 1000);
-    });
-
-    // 6. FINISH GAME
-    socket.on('finish_game', async ({ roomId, result }) => {
         const game = games[roomId];
-        if (game) {
-            const winnerSocketId = socket.id;
-            const loserSocketId = game.players.find(pid => pid !== winnerSocketId);
-
-            if (winnerSocketId && loserSocketId) {
-                const wData = game.playerData[winnerSocketId];
-                const lData = game.playerData[loserSocketId];
-
-                if (wData && lData) {
-                    const multiMode = Number(game.stakeSkr || 0) > 0 ? 'multi_stake' : 'multi_free';
-                    if (wData.wallet && !wData.wallet.startsWith('Guest')) {
-                        const wRes = await updateStats(wData.wallet, 'win', multiMode);
-                        const updatedW = await getUser(wData.wallet);
-                        emitProfileUpdate(winnerSocketId, updatedW, wRes);
-                    }
-                    if (lData.wallet && !lData.wallet.startsWith('Guest')) {
-                        const lRes = await updateStats(lData.wallet, 'loss', multiMode);
-                        const updatedL = await getUser(lData.wallet);
-                        emitProfileUpdate(loserSocketId, updatedL, lRes);
-                    }
-                    await recordMultiplayerMatch({
-                        game,
-                        winnerData: wData,
-                        loserData: lData,
-                        reason: 'win'
-                    });
-                }
-                await settleStakedMatch(game, winnerSocketId, 'win');
-            }
-            delete games[roomId];
-            broadcastOnlinePlayers();
-        }
+        if (!game || !game.players.includes(socket.id)) return;
+        const safeMsg = typeof message === 'string' ? message.slice(0, 240) : '';
+        if (!safeMsg) return;
+        const verifiedSender = game.playerData[socket.id]?.name || sender || 'Player';
+        socket.to(roomId).emit('chat_message', { sender: verifiedSender, text: safeMsg });
     });
 
-    // 7. REGISTER / SYNC PROFILE
+    // 6. FINISH GAME (Disabled — server auto-settles ONLY when 15 checkers are legally borne off!)
+    socket.on('finish_game', () => {
+        console.warn(`[SECURITY] Blocked client finish_game attempt from ${socket.wallet || socket.id}`);
+    });
+
+    // 7. REGISTER / SYNC PROFILE (Cryptographically authenticated via SIWS session token)
     socket.on('register_user', async (data) => {
         try {
-            const wallet = (typeof data === 'string') ? data : data.wallet;
-            const name = (typeof data === 'object' && 'name' in data) ? data.name : undefined;
-            const avatar = (typeof data === 'object' && 'avatar' in data) ? data.avatar : undefined;
+            const rawWallet = (typeof data === 'string') ? data : data?.wallet;
+            const token = (typeof data === 'object' && data) ? data.token : null;
+            const avatar = (typeof data === 'object' && data && 'avatar' in data) ? data.avatar : undefined;
+
+            const verifiedWallet = verifySessionToken(token);
+            const isAuthenticated = !!(verifiedWallet && (!rawWallet || verifiedWallet === rawWallet));
+            const wallet = isAuthenticated ? verifiedWallet : rawWallet;
 
             if (wallet && !wallet.startsWith('Guest')) {
-                // Immediately mark user online before DB roundtrip so presence never lags or drops
                 socket.wallet = wallet;
+                socket.authenticated = isAuthenticated;
                 onlineWallets.set(wallet, socket.id);
                 const prevPresence = onlineUsersMap.get(socket.id);
                 onlineUsersMap.set(socket.id, {
                     socketId: socket.id,
                     wallet,
-                    name: name || prevPresence?.name || formatShortWallet(wallet),
-                    avatar: avatar || prevPresence?.avatar || null,
+                    name: prevPresence?.name || formatShortWallet(wallet),
+                    avatar: prevPresence?.avatar || null,
                     level: prevPresence?.level || 1,
                     wins: prevPresence?.wins || 0,
                     losses: prevPresence?.losses || 0,
@@ -1861,15 +2200,20 @@ io.on('connection', (socket) => {
 
                 const user = await getUser(wallet);
 
-                // Lock identity to verified .skr domain: allow updating name ONLY if it is a .skr domain (or user has no .skr yet)
-                const incomingIsSkr = typeof name === 'string' && name.trim().toLowerCase().endsWith('.skr');
-                const existingIsSkr = typeof user.name === 'string' && user.name.trim().toLowerCase().endsWith('.skr');
-                const allowedName = (incomingIsSkr || (!existingIsSkr && name !== undefined && name !== '')) ? name : undefined;
+                // NEVER trust arbitrary .skr names from clients — verify on-chain from server!
+                let allowedName = undefined;
+                if (isAuthenticated && !hasVerifiedSkrDomain(user.name)) {
+                    const skrLookup = await resolveVerifiedSkrDomainOnServer(wallet, false);
+                    if (skrLookup.ok && skrLookup.domain) {
+                        allowedName = skrLookup.domain;
+                    }
+                }
+                const allowedAvatar = (isAuthenticated && typeof avatar === 'string' && avatar.length <= 65000) ? avatar : undefined;
 
-                if (allowedName !== undefined || (avatar !== undefined && avatar !== null)) {
-                    await updateUserProfile(wallet, allowedName, avatar);
+                if (allowedName !== undefined || allowedAvatar !== undefined) {
+                    await updateUserProfile(wallet, allowedName, allowedAvatar);
                     if (allowedName) user.name = allowedName;
-                    if (avatar) user.avatar = avatar;
+                    if (allowedAvatar) user.avatar = allowedAvatar;
                 }
 
                 // AGGRESSIVE: Clear any existing lobbies for this wallet (e.g. from a past stale connection)
@@ -1879,7 +2223,7 @@ io.on('connection', (socket) => {
                 onlineUsersMap.set(socket.id, {
                     socketId: socket.id,
                     wallet,
-                    name: user.name || allowedName || formatShortWallet(wallet),
+                    name: user.name || formatShortWallet(wallet),
                     avatar: user.avatar || null,
                     level: user.level || 1,
                     wins: user.wins || 0,
@@ -1894,7 +2238,7 @@ io.on('connection', (socket) => {
                     stats: formatUserStats(user)
                 });
                 broadcastOnlinePlayers();
-                console.log(`[SERVER] Registered: ${wallet} (${socket.id}). OnlineWallets: ${onlineWallets.size}`);
+                console.log(`[SERVER] Registered: ${wallet} (${socket.id}) auth=${isAuthenticated}. OnlineWallets: ${onlineWallets.size}`);
             }
         } catch (err) {
             console.error(`[SERVER] Registration error for socket ${socket.id}:`, err);
@@ -1915,6 +2259,10 @@ io.on('connection', (socket) => {
 
         const numericStake = Number(stake) > 0 ? roundSkr(Number(stake)) : 0;
         if (numericStake > 0) {
+            if (!socket.authenticated) {
+                socket.emit('invite_result', { response: 'error', message: 'Reconnect your wallet to play staked SKR matches.' });
+                return;
+            }
             if (!escrowKeyPair) {
                 socket.emit('invite_result', { response: 'error', message: 'SKR Escrow is not configured on the server yet.' });
                 return;
@@ -2098,7 +2446,8 @@ io.on('connection', (socket) => {
                         stats: { wins: profileB.wins || 0, losses: profileB.losses || 0, xp: profileB.xp || 0 },
                         color: 'red'
                     }
-                }
+                },
+                engine: gameEngine.createInitialGameState()
             };
 
             io.to(requesterSocketId).emit('match_found', {
@@ -2209,7 +2558,8 @@ io.on('connection', (socket) => {
                 playerData: {
                     [whiteSid]: whiteData,
                     [redSid]: redData
-                }
+                },
+                engine: gameEngine.createInitialGameState()
             };
 
             if (dbType === 'mongo' && StakeMatch) {
@@ -2267,13 +2617,66 @@ io.on('connection', (socket) => {
         cancelPendingStakeRoom(roomId, `${cancellerName} cancelled the stake deposit.`);
     });
 
-    // 8. SINGLE PLAYER STATS
-    socket.on('update_single_player_stats', async ({ wallet, result }) => {
-        if (wallet && !wallet.startsWith('Guest')) {
-            const spRes = await updateStats(wallet, result, 'single');
-            const user = await getUser(wallet);
-            emitProfileUpdate(socket.id, user, spRes);
+    // 8. SINGLE PLAYER STATS (Anti-Farming: Requires Authenticated Session + Active Match >= 45s + Daily XP Cap)
+    socket.on('start_single_player', ({ difficulty } = {}) => {
+        if (!socket.authenticated || !socket.wallet || socket.wallet.startsWith('Guest')) {
+            return;
         }
+        const sessionId = crypto.randomBytes(12).toString('hex');
+        activeSingleSessions.set(socket.wallet, {
+            sessionId,
+            startedAt: Date.now(),
+            difficulty: typeof difficulty === 'string' ? difficulty : 'beginner'
+        });
+        socket.emit('single_player_session', { sessionId });
+    });
+
+    socket.on('update_single_player_stats', async ({ sessionId, result } = {}) => {
+        if (!socket.authenticated || !socket.wallet || socket.wallet.startsWith('Guest')) {
+            console.warn(`[SECURITY] Rejected unauthenticated single player stats from ${socket.id}`);
+            return;
+        }
+        if (result !== 'win' && result !== 'loss') return;
+
+        const wallet = socket.wallet;
+        const session = activeSingleSessions.get(wallet);
+        if (!session || !sessionId || session.sessionId !== sessionId) {
+            console.warn(`[SECURITY] Rejected single player stats without valid active session for ${wallet}`);
+            const unchanged = await getUser(wallet);
+            emitProfileUpdate(socket.id, unchanged, null);
+            return;
+        }
+        activeSingleSessions.delete(wallet); // One-time use!
+
+        const elapsedMs = Date.now() - session.startedAt;
+        if (elapsedMs < SINGLE_PLAYER_MIN_DURATION_MS) {
+            console.warn(`[SECURITY] Rejected too-fast single player match (${Math.round(elapsedMs / 1000)}s) for ${wallet}`);
+            const unchanged = await getUser(wallet);
+            emitProfileUpdate(socket.id, unchanged, null);
+            return;
+        }
+
+        // Daily XP cap (300 XP / 24h) to stop automated farming bots
+        const now = Date.now();
+        const tracker = dailySingleXpTracker.get(wallet);
+        let dailyXp = 0;
+        if (tracker && (now - tracker.windowStart) < 24 * 60 * 60 * 1000) {
+            dailyXp = tracker.xp;
+        } else {
+            dailySingleXpTracker.set(wallet, { windowStart: now, xp: 0 });
+        }
+        const xpForMatch = result === 'win' ? 10 : 5;
+        if (dailyXp + xpForMatch > SINGLE_PLAYER_DAILY_XP_CAP) {
+            console.warn(`[SECURITY] Daily Single Player XP cap (${SINGLE_PLAYER_DAILY_XP_CAP}) reached for ${wallet}`);
+            const unchanged = await getUser(wallet);
+            emitProfileUpdate(socket.id, unchanged, null);
+            return;
+        }
+        dailySingleXpTracker.get(wallet).xp += xpForMatch;
+
+        const spRes = await updateStats(wallet, result, 'single');
+        const user = await getUser(wallet);
+        emitProfileUpdate(socket.id, user, spRes);
     });
 
     socket.on('disconnect', () => {
