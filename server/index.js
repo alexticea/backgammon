@@ -1307,12 +1307,33 @@ app.get('/api/profile/:wallet', async (req, res) => {
                 };
             });
         }
+        let claims = [];
+        let claimsTotalFromRecords = 0;
+        if (dbType === 'mongo' && ClaimRecord) {
+            const claimRows = await ClaimRecord.find({ wallet: w })
+                .sort({ createdAt: -1 })
+                .limit(50)
+                .lean();
+            claims = claimRows.map((c) => {
+                const amt = Number(c.amountSkr || 0);
+                claimsTotalFromRecords += amt;
+                return {
+                    amountSkr: amt,
+                    signature: c.signature || null,
+                    createdAt: c.createdAt
+                };
+            });
+        }
+        const statsObj = formatUserStats(user);
+        statsObj.totalClaimedSkrPoints = Math.max(Number(statsObj.totalClaimedSkrPoints || 0), claimsTotalFromRecords);
+
         return res.json({
             wallet: user.wallet,
             name: user.name || '',
             avatar: (user.avatar && user.avatar.length <= 60000) ? user.avatar : null,
-            stats: formatUserStats(user),
-            history
+            stats: statsObj,
+            history,
+            claims
         });
     } catch (e) {
         console.error('[PROFILE-API] Error:', e.message);
