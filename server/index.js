@@ -15,6 +15,7 @@ const { Server } = require('socket.io');
 const cors = require('cors');
 const mongoose = require('mongoose');
 const gameEngine = require('./gameEngine');
+const tournamentEngine = require('./tournamentEngine');
 const { Connection, Keypair, PublicKey, Transaction, clusterApiUrl } = require('@solana/web3.js');
 const {
     getAssociatedTokenAddress,
@@ -540,6 +541,7 @@ let User; // Mongoose Model
 let StakeMatch; // Mongoose Model for SKR Staked Matches
 let MatchHistory; // Mongoose Model for ALL Multiplayer Matches (Free & Stake)
 let ClaimRecord; // Mongoose Model for SKR Points Claims
+let TournamentRecord; // Mongoose Model for Completed Tournaments
 let db;   // LowDB Instance
 
 // Social Tracker
@@ -593,6 +595,23 @@ if (process.env.MONGO_URI) {
         createdAt: { type: Date, default: Date.now }
     });
     ClaimRecord = mongoose.model('ClaimRecord', claimRecordSchema);
+
+    const tournamentRecordSchema = new mongoose.Schema({
+        tournamentId: { type: String, required: true, unique: true },
+        name: { type: String, required: true },
+        maxPlayers: { type: Number, required: true },
+        entryFeeSkr: { type: Number, default: 0 },
+        totalPotSkr: { type: Number, default: 0 },
+        firstPrizeSkr: { type: Number, default: 0 },
+        secondPrizeSkr: { type: Number, default: 0 },
+        feeSkr: { type: Number, default: 0 },
+        creatorWallet: { type: String, default: '' },
+        creatorName: { type: String, default: '' },
+        firstPlace: { type: Object, default: null },
+        secondPlace: { type: Object, default: null },
+        completedAt: { type: Date, default: Date.now }
+    });
+    TournamentRecord = mongoose.model('TournamentRecord', tournamentRecordSchema);
 
     const matchHistorySchema = new mongoose.Schema({
         roomId: { type: String, required: true, unique: true },
@@ -1341,6 +1360,42 @@ app.get('/api/profile/:wallet', async (req, res) => {
     }
 });
 
+app.get('/api/tournaments', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const liveList = getSerializedTournamentsList();
+        const liveIds = new Set(liveList.map(t => t.id));
+        let historyList = [];
+        if (dbType === 'mongo' && TournamentRecord) {
+            const rows = await TournamentRecord.find({}).sort({ completedAt: -1 }).limit(15).lean();
+            historyList = rows
+                .filter(r => !liveIds.has(r.tournamentId))
+                .map(r => ({
+                    id: r.tournamentId,
+                    name: r.name,
+                    maxPlayers: r.maxPlayers,
+                    entryFeeSkr: r.entryFeeSkr || 0,
+                    totalPotSkr: r.totalPotSkr || 0,
+                    firstPrizeSkr: r.firstPrizeSkr || 0,
+                    secondPrizeSkr: r.secondPrizeSkr || 0,
+                    feeSkr: r.feeSkr || 0,
+                    creatorWallet: r.creatorWallet || '',
+                    creatorName: r.creatorName || '',
+                    status: 'completed',
+                    players: [],
+                    rounds: [],
+                    firstPlace: r.firstPlace || null,
+                    secondPlace: r.secondPlace || null,
+                    completedAt: r.completedAt ? new Date(r.completedAt).getTime() : Date.now()
+                }));
+        }
+        res.json({ tournaments: [...liveList, ...historyList].slice(0, 30) });
+    } catch (e) {
+        console.error('[TOURNAMENT-API] Error:', e.message);
+        res.json({ tournaments: getSerializedTournamentsList() });
+    }
+});
+
 app.get('/api/multiplayer/overview', async (req, res) => {
     try {
         let recentMatches = [];
@@ -1565,7 +1620,8 @@ const cancelPendingStakeRoom = async (roomId, reasonText) => {
 
 // Settle a completed staked 1v1 match: pay winner 95% of total pot (5% platform fee retained in escrow)
 const settleStakedMatch = async (game, winnerSocketId, reason = 'win') => {
-    if (!game || !game.stakeSkr || game.stakeSkr <= 0) return;
+    if (!game || game.tournamentId) return; // Tournament pots settle 70%/25% at the Final
+    if (!game.stakeSkr || game.stakeSkr <= 0) return;
     if (game.payoutProcessed) return;
     game.payoutProcessed = true;
 
@@ -1667,12 +1723,298 @@ const clearLobby = (socketId, wallet = null) => {
     return cleared;
 };
 
+// --- TOURNAMENTS (4 or 8 PLAYERS, FREE OR SKR ESCROW, 70% 1ST / 25% 2ND / 5% FEE) ---
+const tournaments = {};               // tournamentId -> tournament object
+const tournamentExpiryTimers = {};    // tournamentId -> timeout
+const tournamentWaitTimers = {};      // `${tournamentId}_${r}_${m}` -> timeout
+const TOURNAMENT_OPEN_TTL_MS = 30 * 60 * 1000; // Auto-cancel & refund open unfilled tournament after 30m
+
+const getSerializedTournamentsList = () => {
+    const all = Object.values(tournaments)
+        .filter(t => t.status !== 'cancelled')
+        .sort((a, b) => {
+            const rank = (s) => (s === 'in_progress' ? 0 : (s === 'open' ? 1 : 2));
+            const rDiff = rank(a.status) - rank(b.status);
+            if (rDiff !== 0) return rDiff;
+            return (b.createdAt || 0) - (a.createdAt || 0);
+        });
+    const active = all.filter(t => t.status === 'open' || t.status === 'in_progress');
+    const done = all.filter(t => t.status === 'completed').slice(0, 10);
+    return [...active, ...done].map(tournamentEngine.serializeTournament);
+};
+
+const broadcastTournaments = () => {
+    io.emit('tournaments_update', getSerializedTournamentsList());
+};
+
+const emitTournamentUpdateToParticipants = (tournament, eventName = 'tournament_update', extra = {}) => {
+    const serialized = tournamentEngine.serializeTournament(tournament);
+    for (const p of (tournament.players || [])) {
+        const sid = onlineWallets.get(p.wallet);
+        if (sid) {
+            io.to(sid).emit(eventName, { tournament: serialized, ...extra });
+        }
+    }
+    broadcastTournaments();
+};
+
+const findActiveTournamentForWallet = (wallet) => {
+    if (!wallet || wallet.startsWith('Guest')) return null;
+    for (const t of Object.values(tournaments)) {
+        if ((t.status === 'open' || t.status === 'in_progress') && t.players.some(p => p.wallet === wallet)) {
+            return t;
+        }
+    }
+    return null;
+};
+
+const cancelAndRefundTournament = async (tournamentId, reason = 'Tournament cancelled.') => {
+    const t = tournaments[tournamentId];
+    if (!t || t.status !== 'open') return;
+    t.status = 'cancelled';
+    if (tournamentExpiryTimers[tournamentId]) {
+        clearTimeout(tournamentExpiryTimers[tournamentId]);
+        delete tournamentExpiryTimers[tournamentId];
+    }
+
+    const paidPlayers = t.players.filter(p => t.entryFeeSkr > 0 && p.paid);
+    for (const p of paidPlayers) {
+        const ref = await sendEscrowSkr(p.wallet, t.entryFeeSkr, 'tournament_cancel_refund');
+        const sid = onlineWallets.get(p.wallet);
+        if (sid) {
+            io.to(sid).emit('tournament_cancelled', {
+                tournamentId,
+                name: t.name,
+                reason,
+                refundSkr: t.entryFeeSkr,
+                refundSuccess: ref.success,
+                refundSig: ref.signature || null
+            });
+        }
+    }
+    for (const p of t.players.filter(p => !(t.entryFeeSkr > 0 && p.paid))) {
+        const sid = onlineWallets.get(p.wallet);
+        if (sid) {
+            io.to(sid).emit('tournament_cancelled', {
+                tournamentId,
+                name: t.name,
+                reason,
+                refundSkr: 0
+            });
+        }
+    }
+    delete tournaments[tournamentId];
+    broadcastTournaments();
+};
+
+const launchTournamentMatch = async (tournament, roundIndex, matchIndex) => {
+    if (!tournament || tournament.status !== 'in_progress') return;
+    const round = tournament.rounds[roundIndex];
+    if (!round || !round[matchIndex]) return;
+    const match = round[matchIndex];
+    if (match.status !== 'pending' || !match.p1 || !match.p2) return;
+
+    const p1Sid = onlineWallets.get(match.p1.wallet);
+    const p2Sid = onlineWallets.get(match.p2.wallet);
+    const p1Sock = p1Sid ? io.sockets.sockets.get(p1Sid) : null;
+    const p2Sock = p2Sid ? io.sockets.sockets.get(p2Sid) : null;
+
+    // If either player is temporarily offline, give them a 60s grace window before walkover forfeit
+    const waitKey = `${tournament.id}_${roundIndex}_${matchIndex}`;
+    if (!p1Sock || !p2Sock) {
+        if (!tournamentWaitTimers[waitKey]) {
+            console.log(`[TOURNAMENT] Waiting up to 60s for offline player(s) in ${tournament.id} R${roundIndex}M${matchIndex}`);
+            tournamentWaitTimers[waitKey] = setTimeout(async () => {
+                delete tournamentWaitTimers[waitKey];
+                const curT = tournaments[tournament.id];
+                if (!curT || curT.status !== 'in_progress') return;
+                const curM = curT.rounds[roundIndex]?.[matchIndex];
+                if (!curM || curM.status !== 'pending') return;
+                const s1 = onlineWallets.get(curM.p1.wallet);
+                const s2 = onlineWallets.get(curM.p2.wallet);
+                if (s1 && s2) {
+                    launchTournamentMatch(curT, roundIndex, matchIndex);
+                } else {
+                    const winnerW = s1 ? curM.p1.wallet : (s2 ? curM.p2.wallet : curM.p1.wallet);
+                    const loserW = winnerW === curM.p1.wallet ? curM.p2.wallet : curM.p1.wallet;
+                    await onTournamentMatchFinished({
+                        tournamentId: curT.id,
+                        tournamentName: curT.name,
+                        roundIndex,
+                        matchIndex
+                    }, winnerW, loserW, 'no_show_forfeit');
+                }
+            }, 60000);
+        }
+        return;
+    }
+
+    if (tournamentWaitTimers[waitKey]) {
+        clearTimeout(tournamentWaitTimers[waitKey]);
+        delete tournamentWaitTimers[waitKey];
+    }
+
+    const roomId = `tmatch_${tournament.id}_r${roundIndex}_m${matchIndex}_${Date.now()}`;
+    match.status = 'playing';
+    match.roomId = roomId;
+
+    p1Sock.join(roomId);
+    p2Sock.join(roomId);
+
+    const prof1 = await getUser(match.p1.wallet).catch(() => ({}));
+    const prof2 = await getUser(match.p2.wallet).catch(() => ({}));
+
+    games[roomId] = {
+        id: roomId,
+        startedAt: Date.now(),
+        stakeSkr: tournament.entryFeeSkr || 0,
+        tournamentId: tournament.id,
+        tournamentName: tournament.name,
+        roundIndex,
+        matchIndex,
+        roundLabel: match.roundLabel,
+        players: [p1Sid, p2Sid],
+        playerData: {
+            [p1Sid]: {
+                wallet: match.p1.wallet,
+                name: match.p1.name,
+                avatar: (prof1.avatar && prof1.avatar.length <= 60000) ? prof1.avatar : null,
+                level: prof1.level || match.p1.level || 1,
+                stats: { wins: prof1.wins || 0, losses: prof1.losses || 0, xp: prof1.xp || 0 },
+                color: 'white'
+            },
+            [p2Sid]: {
+                wallet: match.p2.wallet,
+                name: match.p2.name,
+                avatar: (prof2.avatar && prof2.avatar.length <= 60000) ? prof2.avatar : null,
+                level: prof2.level || match.p2.level || 1,
+                stats: { wins: prof2.wins || 0, losses: prof2.losses || 0, xp: prof2.xp || 0 },
+                color: 'red'
+            }
+        },
+        engine: gameEngine.createInitialGameState()
+    };
+
+    const meta = {
+        roomId,
+        players: games[roomId].playerData,
+        stakeSkr: 0, // Prevent per-match 1v1 escrow banner; show tournament meta instead
+        tournament: {
+            id: tournament.id,
+            name: tournament.name,
+            roundIndex,
+            matchIndex,
+            roundLabel: match.roundLabel,
+            entryFeeSkr: tournament.entryFeeSkr,
+            totalPotSkr: tournament.totalPotSkr,
+            firstPrizeSkr: tournament.firstPrizeSkr,
+            secondPrizeSkr: tournament.secondPrizeSkr
+        }
+    };
+
+    io.to(p1Sid).emit('match_found', { ...meta, yourColor: 'white' });
+    io.to(p2Sid).emit('match_found', { ...meta, yourColor: 'red' });
+
+    clearLobby(p1Sid, match.p1.wallet);
+    clearLobby(p2Sid, match.p2.wallet);
+    broadcastOnlinePlayers();
+    emitTournamentUpdateToParticipants(tournament, 'tournament_update');
+
+    setTimeout(() => {
+        io.to(p1Sid).emit('assign_color', 'white');
+        io.to(p2Sid).emit('assign_color', 'red');
+    }, 500);
+};
+
+const onTournamentMatchFinished = async (game, winnerWallet, loserWallet, reason = 'win') => {
+    if (!game || !game.tournamentId) return;
+    const t = tournaments[game.tournamentId];
+    if (!t || t.status !== 'in_progress') return;
+
+    const res = tournamentEngine.recordMatchResult(
+        t,
+        game.roundIndex,
+        game.matchIndex,
+        winnerWallet,
+        loserWallet,
+        reason
+    );
+    if (!res.ok) return;
+
+    console.log(`[TOURNAMENT] ${t.id} R${game.roundIndex}M${game.matchIndex} finished: winner=${winnerWallet} completed=${res.completed}`);
+
+    if (!res.completed) {
+        emitTournamentUpdateToParticipants(t, 'tournament_update', {
+            lastMatchWinner: winnerWallet,
+            lastMatchLoser: loserWallet
+        });
+        if (res.nextMatchReady) {
+            const nextM = res.nextMatch;
+            for (const w of [nextM.p1?.wallet, nextM.p2?.wallet].filter(Boolean)) {
+                const sid = onlineWallets.get(w);
+                if (sid) {
+                    io.to(sid).emit('tournament_next_match_soon', {
+                        tournamentId: t.id,
+                        tournamentName: t.name,
+                        roundLabel: nextM.roundLabel,
+                        startsInSec: 4
+                    });
+                }
+            }
+            setTimeout(() => {
+                launchTournamentMatch(t, res.nextRoundIndex, res.nextMatchIndex);
+            }, 4000);
+        }
+        return;
+    }
+
+    // FINAL COMPLETED — PAY 70% TO 1ST PLACE, 25% TO 2ND PLACE (5% FEE RETAINED IN ESCROW)
+    if (t.entryFeeSkr > 0 && !t.payoutProcessed) {
+        t.payoutProcessed = true;
+        if (t.firstPlace && t.firstPrizeSkr > 0) {
+            const pay1 = await sendEscrowSkr(t.firstPlace.wallet, t.firstPrizeSkr, 'tournament_1st_prize');
+            t.firstPlace.payoutSig = pay1.signature || null;
+            t.firstPlace.payoutError = pay1.success ? null : (pay1.error || 'Payout failed');
+        }
+        if (t.secondPlace && t.secondPrizeSkr > 0) {
+            const pay2 = await sendEscrowSkr(t.secondPlace.wallet, t.secondPrizeSkr, 'tournament_2nd_prize');
+            t.secondPlace.payoutSig = pay2.signature || null;
+            t.secondPlace.payoutError = pay2.success ? null : (pay2.error || 'Payout failed');
+        }
+    }
+
+    if (dbType === 'mongo' && TournamentRecord) {
+        try {
+            await TournamentRecord.create({
+                tournamentId: t.id,
+                name: t.name,
+                maxPlayers: t.maxPlayers,
+                entryFeeSkr: t.entryFeeSkr,
+                totalPotSkr: t.totalPotSkr,
+                firstPrizeSkr: t.firstPrizeSkr,
+                secondPrizeSkr: t.secondPrizeSkr,
+                feeSkr: t.feeSkr,
+                creatorWallet: t.creatorWallet,
+                creatorName: t.creatorName,
+                firstPlace: t.firstPlace,
+                secondPlace: t.secondPlace,
+                completedAt: new Date()
+            });
+        } catch (dbErr) {
+            console.error('[TOURNAMENT] DB record save error:', dbErr.message);
+        }
+    }
+
+    emitTournamentUpdateToParticipants(t, 'tournament_completed');
+};
+
 io.on('connection', (socket) => {
     console.log('User connected:', socket.id);
 
     // Initial broadcast for this connection
     const initialPlayers = buildOnlinePlayersList();
     socket.emit('online_players_update', initialPlayers);
+    socket.emit('tournaments_update', getSerializedTournamentsList());
     socket.emit('online_count_update', { count: initialPlayers.length, sockets: io.sockets.sockets.size });
 
     socket.on('get_online_players', () => {
@@ -2010,6 +2352,9 @@ io.on('connection', (socket) => {
         await settleStakedMatch(game, winnerSocketId, 'win');
         delete games[roomId];
         broadcastOnlinePlayers();
+        if (game.tournamentId && wData && lData) {
+            await onTournamentMatchFinished(game, wData.wallet, lData.wallet, 'win');
+        }
     };
 
     socket.on('opening_roll_request', ({ roomId } = {}) => {
@@ -2169,6 +2514,9 @@ io.on('connection', (socket) => {
         }
         delete games[roomId];
         broadcastOnlinePlayers();
+        if (game.tournamentId && game.playerData[winnerSocketId] && game.playerData[loserSocketId]) {
+            await onTournamentMatchFinished(game, game.playerData[winnerSocketId].wallet, game.playerData[loserSocketId].wallet, resignReason);
+        }
     });
 
     // 3. SYNC (Disabled — server is single authoritative source of truth)
@@ -2259,6 +2607,19 @@ io.on('connection', (socket) => {
                     stats: formatUserStats(user)
                 });
                 broadcastOnlinePlayers();
+                socket.emit('tournaments_update', getSerializedTournamentsList());
+
+                // If this player is waiting in an in-progress tournament match, launch immediately!
+                const activeT = findActiveTournamentForWallet(wallet);
+                if (activeT && activeT.status === 'in_progress') {
+                    for (const round of activeT.rounds) {
+                        for (const m of round) {
+                            if (m.status === 'pending' && m.p1 && m.p2 && (m.p1.wallet === wallet || m.p2.wallet === wallet)) {
+                                launchTournamentMatch(activeT, m.roundIndex, m.matchIndex);
+                            }
+                        }
+                    }
+                }
                 console.log(`[SERVER] Registered: ${wallet} (${socket.id}) auth=${isAuthenticated}. OnlineWallets: ${onlineWallets.size}`);
             }
         } catch (err) {
@@ -2700,6 +3061,193 @@ io.on('connection', (socket) => {
         emitProfileUpdate(socket.id, user, spRes);
     });
 
+    // 9. TOURNAMENTS (CREATE / JOIN / LEAVE / LIST)
+    socket.on('get_tournaments', () => {
+        socket.emit('tournaments_update', getSerializedTournamentsList());
+    });
+
+    socket.on('create_tournament', async ({ name, maxPlayers, entryFeeSkr, depositSig } = {}) => {
+        if (!socket.wallet || socket.wallet.startsWith('Guest')) {
+            socket.emit('tournament_error', { message: 'Connect your Solana wallet to create a tournament.' });
+            return;
+        }
+        const entry = Number(entryFeeSkr) > 0 ? roundSkr(Number(entryFeeSkr)) : 0;
+        const size = Number(maxPlayers) === 8 ? 8 : 4;
+
+        if (entry > 0) {
+            if (!socket.authenticated) {
+                socket.emit('tournament_error', { message: 'Reconnect your wallet to create a staked SKR tournament.' });
+                return;
+            }
+            if (!escrowKeyPair) {
+                socket.emit('tournament_error', { message: 'SKR Escrow is not configured on the server yet.' });
+                return;
+            }
+            if (entry > 100000) {
+                socket.emit('tournament_error', { message: 'Entry fee exceeds maximum limit.' });
+                return;
+            }
+            const check = await verifySkrDeposit(depositSig, socket.wallet, entry);
+            if (!check.verified) {
+                socket.emit('tournament_error', { message: check.reason || 'On-chain SKR deposit verification failed.' });
+                return;
+            }
+        }
+
+        const existingT = findActiveTournamentForWallet(socket.wallet);
+        if (existingT) {
+            if (entry > 0) {
+                await sendEscrowSkr(socket.wallet, entry, 'tournament_duplicate_refund');
+            }
+            socket.emit('tournament_error', { message: `You are already in tournament "${existingT.name}".` });
+            return;
+        }
+
+        const user = await getUser(socket.wallet).catch(() => ({}));
+        const creatorName = user.name || formatShortWallet(socket.wallet);
+        const t = tournamentEngine.createTournament({
+            name,
+            maxPlayers: size,
+            entryFeeSkr: entry,
+            creator: {
+                wallet: socket.wallet,
+                name: creatorName,
+                avatar: (user.avatar && user.avatar.length <= 60000) ? user.avatar : null,
+                level: user.level || 1,
+                stats: { wins: user.wins || 0, losses: user.losses || 0, xp: user.xp || 0 },
+                paid: entry > 0,
+                depositSig: entry > 0 ? depositSig : null
+            }
+        });
+
+        tournaments[t.id] = t;
+        tournamentExpiryTimers[t.id] = setTimeout(() => {
+            cancelAndRefundTournament(t.id, 'Tournament expired (did not fill within 30 minutes).');
+        }, TOURNAMENT_OPEN_TTL_MS);
+
+        console.log(`[TOURNAMENT] Created ${t.id} "${t.name}" (${size}p, entry=${entry} SKR) by ${creatorName}`);
+        socket.emit('tournament_joined', { tournament: tournamentEngine.serializeTournament(t) });
+        broadcastTournaments();
+    });
+
+    socket.on('join_tournament', async ({ tournamentId, depositSig } = {}) => {
+        if (!socket.wallet || socket.wallet.startsWith('Guest')) {
+            socket.emit('tournament_error', { message: 'Connect your Solana wallet to join a tournament.' });
+            return;
+        }
+        const t = tournaments[tournamentId];
+        if (!t || t.status !== 'open') {
+            socket.emit('tournament_error', { message: 'Tournament is no longer open for registration.' });
+            return;
+        }
+        if (t.players.some(p => p.wallet === socket.wallet)) {
+            socket.emit('tournament_joined', { tournament: tournamentEngine.serializeTournament(t) });
+            return;
+        }
+        const otherT = findActiveTournamentForWallet(socket.wallet);
+        if (otherT) {
+            socket.emit('tournament_error', { message: `You are already registered in "${otherT.name}".` });
+            return;
+        }
+
+        const entry = Number(t.entryFeeSkr || 0);
+        if (entry > 0) {
+            if (!socket.authenticated) {
+                socket.emit('tournament_error', { message: 'Reconnect your wallet to join a staked SKR tournament.' });
+                return;
+            }
+            const check = await verifySkrDeposit(depositSig, socket.wallet, entry);
+            // Re-check tournament didn't fill or cancel while tx confirmed on-chain!
+            if (!tournaments[tournamentId] || tournaments[tournamentId].status !== 'open' || tournaments[tournamentId].players.length >= tournaments[tournamentId].maxPlayers) {
+                if (check.verified) {
+                    const ref = await sendEscrowSkr(socket.wallet, entry, 'tournament_late_join_refund');
+                    socket.emit('tournament_error', {
+                        message: ref.success
+                            ? `Tournament filled while your deposit confirmed. Refunded ${entry} SKR automatically!`
+                            : 'Tournament filled while confirming. Contact support for refund.'
+                    });
+                } else {
+                    socket.emit('tournament_error', { message: 'Tournament is already full.' });
+                }
+                return;
+            }
+            if (!check.verified) {
+                socket.emit('tournament_error', { message: check.reason || 'On-chain SKR deposit verification failed.' });
+                return;
+            }
+        }
+
+        if (t.players.length >= t.maxPlayers) {
+            socket.emit('tournament_error', { message: 'Tournament is already full.' });
+            return;
+        }
+
+        const user = await getUser(socket.wallet).catch(() => ({}));
+        const playerName = user.name || formatShortWallet(socket.wallet);
+        t.players.push({
+            wallet: socket.wallet,
+            name: playerName,
+            avatar: (user.avatar && user.avatar.length <= 60000) ? user.avatar : null,
+            level: user.level || 1,
+            stats: { wins: user.wins || 0, losses: user.losses || 0, xp: user.xp || 0 },
+            paid: entry > 0,
+            depositSig: entry > 0 ? depositSig : null,
+            joinedAt: Date.now()
+        });
+
+        console.log(`[TOURNAMENT] ${playerName} joined ${t.id} (${t.players.length}/${t.maxPlayers})`);
+        socket.emit('tournament_joined', { tournament: tournamentEngine.serializeTournament(t) });
+        emitTournamentUpdateToParticipants(t, 'tournament_update');
+
+        // Start bracket automatically when full!
+        if (t.players.length === t.maxPlayers) {
+            if (tournamentExpiryTimers[t.id]) {
+                clearTimeout(tournamentExpiryTimers[t.id]);
+                delete tournamentExpiryTimers[t.id];
+            }
+            const started = tournamentEngine.startBracket(t);
+            if (started.ok) {
+                console.log(`[TOURNAMENT] Bracket STARTED for ${t.id} (${t.maxPlayers} players, ${t.rounds.length} rounds)`);
+                emitTournamentUpdateToParticipants(t, 'tournament_started');
+                setTimeout(() => {
+                    for (let mIdx = 0; mIdx < t.rounds[0].length; mIdx++) {
+                        launchTournamentMatch(t, 0, mIdx);
+                    }
+                }, 2500);
+            }
+        }
+    });
+
+    socket.on('leave_tournament', async ({ tournamentId } = {}) => {
+        if (!socket.wallet || socket.wallet.startsWith('Guest')) return;
+        const t = tournaments[tournamentId];
+        if (!t || t.status !== 'open') {
+            socket.emit('tournament_error', { message: 'Cannot leave after tournament has started.' });
+            return;
+        }
+        const idx = t.players.findIndex(p => p.wallet === socket.wallet);
+        if (idx === -1) return;
+
+        // If creator leaves or last player leaves, cancel & refund everyone
+        if (t.creatorWallet === socket.wallet || t.players.length <= 1) {
+            await cancelAndRefundTournament(tournamentId, `Cancelled by ${t.creatorName}.`);
+            return;
+        }
+
+        const [removed] = t.players.splice(idx, 1);
+        let refundSig = null;
+        if (t.entryFeeSkr > 0 && removed.paid) {
+            const ref = await sendEscrowSkr(removed.wallet, t.entryFeeSkr, 'tournament_leave_refund');
+            refundSig = ref.signature || null;
+        }
+        socket.emit('tournament_left', {
+            tournamentId,
+            refundSkr: (t.entryFeeSkr > 0 && removed.paid) ? t.entryFeeSkr : 0,
+            refundSig
+        });
+        emitTournamentUpdateToParticipants(t, 'tournament_update');
+    });
+
     socket.on('disconnect', () => {
         onlineUsersMap.delete(socket.id);
         if (socket.wallet) {
@@ -2776,6 +3324,9 @@ io.on('connection', (socket) => {
                                 io.to(roomId).emit('game_update', { type: 'opponent_disconnected', payload: {} });
                                 delete games[roomId];
                                 broadcastOnlinePlayers();
+                                if (game.tournamentId && winnerSocketId && game.playerData[winnerSocketId]) {
+                                    await onTournamentMatchFinished(game, game.playerData[winnerSocketId].wallet, wallet, 'disconnect_forfeit');
+                                }
                             }
                             delete disconnectTimers[wallet];
                         }, 60000)
