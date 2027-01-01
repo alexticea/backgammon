@@ -1379,7 +1379,7 @@ app.get('/api/users/directory', async (req, res) => {
         if (dbType === 'mongo' && User) {
             rawUsers = await User.find({
                 wallet: { $exists: true, $ne: null, $not: /^Guest/ }
-            }).sort({ xp: -1, wins: -1 }).limit(200).lean();
+            }).sort({ xp: -1, wins: -1 }).lean();
         } else {
             rawUsers = (db.get('users').value() || []).filter(u => u.wallet && !u.wallet.startsWith('Guest'));
         }
@@ -1402,8 +1402,7 @@ app.get('/api/users/directory', async (req, res) => {
                 if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
                 if (a.hasSkr !== b.hasSkr) return a.hasSkr ? -1 : 1;
                 return b.level - a.level;
-            })
-            .slice(0, 80);
+            });
         res.json({ users: list });
     } catch (e) {
         console.error('[DIRECTORY-API] Error:', e.message);
