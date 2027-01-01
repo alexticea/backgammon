@@ -3069,7 +3069,7 @@ io.on('connection', (socket) => {
         if (socket.wallet) emitPendingTournamentInvitesForWallet(socket, socket.wallet);
     });
 
-    socket.on('create_tournament', async ({ name, entryFeeSkr, depositSig, invitedWallets } = {}) => {
+    socket.on('create_tournament', async ({ name, entryFeeSkr, durationHours, depositSig, invitedWallets } = {}) => {
         if (!socket.wallet || socket.wallet.startsWith('Guest')) {
             socket.emit('tournament_error', { message: 'Connect your Solana wallet to create a tournament.' });
             return;
@@ -3115,6 +3115,7 @@ io.on('connection', (socket) => {
         const t = tournamentEngine.createTournament({
             name,
             entryFeeSkr: entry,
+            durationHours: Number(durationHours) || 24,
             creator: {
                 wallet: socket.wallet,
                 name: creatorName,
@@ -3370,6 +3371,8 @@ io.on('connection', (socket) => {
 
         const key = `${tournamentId}:${socket.wallet}->${targetWallet}`;
         pendingTournamentChallenges.set(key, { createdAt: Date.now() });
+        tournamentEngine.recordChallengeAttempt(t, socket.wallet, targetWallet);
+        await saveTournamentToDb(t);
         io.to(targetSid).emit('tournament_match_challenge', {
             tournamentId,
             tournamentName: t.name,
@@ -3389,14 +3392,41 @@ io.on('connection', (socket) => {
 
         const t = tournaments[tournamentId];
         const reqSid = onlineWallets.get(fromWallet);
-        if (!saved || !t || !reqSid) return;
+        if (!saved || !t) return;
 
         if (response !== 'accept') {
             const me = t.players.find(p => p.wallet === socket.wallet);
-            io.to(reqSid).emit('tournament_error', { message: `${me?.name || 'Opponent'} declined your tournament challenge.` });
+            const challenger = t.players.find(p => p.wallet === fromWallet);
+            const decRes = tournamentEngine.recordChallengeDecline(t, fromWallet, socket.wallet);
+            await saveTournamentToDb(t);
+
+            if (decRes.forfeited) {
+                console.log(`[TOURNAMENT-RR] ${me?.name || socket.wallet} reached 3 declines vs ${challenger?.name || fromWallet} -> FORFEIT WIN!`);
+                if (reqSid) {
+                    io.to(reqSid).emit('tournament_error', {
+                        message: `${me?.name || 'Opponent'} declined 3 times — you win by Forfeit (+3 PTS)!`
+                    });
+                }
+                socket.emit('tournament_error', {
+                    message: `3 declines reached vs ${challenger?.name || 'Opponent'} — match awarded by Forfeit.`
+                });
+                if (decRes.matchRes && decRes.matchRes.completed) {
+                    await settleCompletedTournament(t);
+                } else {
+                    emitTournamentUpdateToMembers(t, 'tournament_update');
+                }
+            } else {
+                if (reqSid) {
+                    io.to(reqSid).emit('tournament_error', {
+                        message: `${me?.name || 'Opponent'} declined (${decRes.declines}/3 declines — 3 = automatic Forfeit).`
+                    });
+                }
+                emitTournamentUpdateToMembers(t, 'tournament_update');
+            }
             return;
         }
 
+        if (!reqSid) return;
         if (tournamentEngine.hasPairPlayed(t, fromWallet, socket.wallet)) {
             socket.emit('tournament_error', { message: 'This tournament matchup was already played.' });
             return;
@@ -3508,4 +3538,18 @@ server.listen(PORT, () => {
     setInterval(() => {
         broadcastOnlinePlayers();
     }, 10000); // Every 10 seconds
+
+    // Auto-finalize & pay out expired Round-Robin tournaments so funds can never get stuck!
+    setInterval(async () => {
+        const now = Date.now();
+        for (const t of Object.values(tournaments)) {
+            if (t && t.status === 'in_progress' && t.deadlineAt && now >= t.deadlineAt) {
+                console.log(`[TOURNAMENT-RR] Deadline reached for ${t.id} "${t.name}" — resolving unplayed matches & settling payouts!`);
+                const finRes = tournamentEngine.resolveExpiredTournament(t);
+                if (finRes.ok && finRes.completed) {
+                    await settleCompletedTournament(t);
+                }
+            }
+        }
+    }, 30000); // Check every 30 seconds
 });

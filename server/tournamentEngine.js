@@ -43,8 +43,11 @@ function syncTournamentPrizes(t) {
     return t;
 }
 
-function createTournament({ name, entryFeeSkr, creator, invitedList = [] }) {
+function createTournament({ name, entryFeeSkr, durationHours = 24, creator, invitedList = [] }) {
     const entry = Number(entryFeeSkr) > 0 ? roundSkr(Number(entryFeeSkr)) : 0;
+    const allowedHours = [1, 6, 24, 48, 168];
+    const cleanHours = allowedHours.includes(Number(durationHours)) ? Number(durationHours) : 24;
+    const durationMs = cleanHours * 60 * 60 * 1000;
     const id = `trn_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const cleanName = (typeof name === 'string' && name.trim().length > 0)
         ? name.trim().slice(0, 32)
@@ -91,6 +94,10 @@ function createTournament({ name, entryFeeSkr, creator, invitedList = [] }) {
         }],
         invitedPlayers: cleanInvites,
         matches: [], // Completed round-robin matches: { pairKey, p1Wallet, p1Name, p2Wallet, p2Name, winnerWallet, loserWallet, reason, playedAt }
+        challengeLog: {}, // pairKey -> { challengesBy: {}, declinesBy: {}, lastDeclineAt: {} }
+        durationHours: cleanHours,
+        durationMs,
+        deadlineAt: null,
         firstPlace: null,
         secondPlace: null,
         organizerPayout: null,
@@ -158,6 +165,8 @@ function closeTournamentRoom(tournament) {
     }
     tournament.status = 'in_progress';
     tournament.closedAt = Date.now();
+    const dur = Number(tournament.durationMs) > 0 ? Number(tournament.durationMs) : (24 * 60 * 60 * 1000);
+    tournament.deadlineAt = tournament.closedAt + dur;
     // Mark any remaining pending invites as expired/rejected once room closes
     for (const inv of (tournament.invitedPlayers || [])) {
         if (inv.status === 'pending') {
@@ -231,6 +240,88 @@ function computeStandings(tournament) {
 function hasPairPlayed(tournament, w1, w2) {
     const pk = makePairKey(w1, w2);
     return (tournament.matches || []).some(m => m.pairKey === pk);
+}
+
+const DECLINE_FORFEIT_LIMIT = 3;
+const DECLINE_COOLDOWN_MS = 30 * 1000; // Prevent spamming 3 rapid challenges in 2 seconds
+
+function ensurePairLog(tournament, w1, w2) {
+    if (!tournament.challengeLog) tournament.challengeLog = {};
+    const pk = makePairKey(w1, w2);
+    if (!tournament.challengeLog[pk]) {
+        tournament.challengeLog[pk] = { challengesBy: {}, declinesBy: {}, lastDeclineAt: {} };
+    }
+    return { pk, log: tournament.challengeLog[pk] };
+}
+
+function recordChallengeAttempt(tournament, challengerWallet, targetWallet) {
+    const { log } = ensurePairLog(tournament, challengerWallet, targetWallet);
+    log.challengesBy[challengerWallet] = (log.challengesBy[challengerWallet] || 0) + 1;
+    return log.challengesBy[challengerWallet];
+}
+
+function recordChallengeDecline(tournament, challengerWallet, declinerWallet) {
+    if (hasPairPlayed(tournament, challengerWallet, declinerWallet)) {
+        return { forfeited: false, declines: 0, alreadyPlayed: true };
+    }
+    const { log } = ensurePairLog(tournament, challengerWallet, declinerWallet);
+    const now = Date.now();
+    const prevTs = log.lastDeclineAt[declinerWallet] || 0;
+    // Count decline only if at least 30s passed since last counted decline for this pair (anti-spam)
+    if (now - prevTs >= DECLINE_COOLDOWN_MS) {
+        log.declinesBy[declinerWallet] = (log.declinesBy[declinerWallet] || 0) + 1;
+        log.lastDeclineAt[declinerWallet] = now;
+    }
+    const declines = log.declinesBy[declinerWallet] || 0;
+    if (declines >= DECLINE_FORFEIT_LIMIT) {
+        const matchRes = recordRoundRobinMatch(tournament, challengerWallet, declinerWallet, 'decline_forfeit');
+        return { forfeited: true, declines, matchRes };
+    }
+    return { forfeited: false, declines };
+}
+
+function resolveExpiredTournament(tournament) {
+    if (!tournament || tournament.status !== 'in_progress') {
+        return { ok: false, error: 'Tournament not in progress.' };
+    }
+    const players = tournament.players || [];
+    for (let i = 0; i < players.length; i++) {
+        for (let j = i + 1; j < players.length; j++) {
+            const pA = players[i];
+            const pB = players[j];
+            if (hasPairPlayed(tournament, pA.wallet, pB.wallet)) continue;
+            const pk = makePairKey(pA.wallet, pB.wallet);
+            const log = (tournament.challengeLog && tournament.challengeLog[pk]) || null;
+            const cA = Number(log?.challengesBy?.[pA.wallet] || 0);
+            const cB = Number(log?.challengesBy?.[pB.wallet] || 0);
+            if (cA > cB) {
+                tournament.matches.push({
+                    pairKey: pk,
+                    p1Wallet: pA.wallet,
+                    p1Name: pA.name,
+                    p2Wallet: pB.wallet,
+                    p2Name: pB.name,
+                    winnerWallet: pA.wallet,
+                    loserWallet: pB.wallet,
+                    reason: 'timeout_forfeit',
+                    playedAt: Date.now()
+                });
+            } else if (cB > cA) {
+                tournament.matches.push({
+                    pairKey: pk,
+                    p1Wallet: pB.wallet,
+                    p1Name: pB.name,
+                    p2Wallet: pA.wallet,
+                    p2Name: pA.name,
+                    winnerWallet: pB.wallet,
+                    loserWallet: pA.wallet,
+                    reason: 'timeout_forfeit',
+                    playedAt: Date.now()
+                });
+            }
+        }
+    }
+    return finalizeTournament(tournament);
 }
 
 function recordRoundRobinMatch(tournament, winnerWallet, loserWallet, reason = 'win') {
@@ -349,6 +440,9 @@ function serializeTournament(t) {
             invitedAt: i.invitedAt
         })),
         matches: (t.matches || []).map(m => ({ ...m })),
+        challengeLog: t.challengeLog || {},
+        durationHours: t.durationHours || 24,
+        deadlineAt: t.deadlineAt || null,
         standings,
         totalMatches,
         completedMatches,
@@ -371,6 +465,9 @@ module.exports = {
     closeTournamentRoom,
     computeStandings,
     hasPairPlayed,
+    recordChallengeAttempt,
+    recordChallengeDecline,
+    resolveExpiredTournament,
     recordRoundRobinMatch,
     finalizeTournament,
     serializeTournament
