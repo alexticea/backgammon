@@ -1178,7 +1178,7 @@ app.get('/api/admin/overview', async (req, res) => {
         if (dbType === 'mongo' && User) {
             rawUsers = await User.find({
                 wallet: { $exists: true, $ne: null, $not: /^Guest/ }
-            }).sort({ xp: -1, wins: -1 }).lean();
+            }).select('wallet name level wins losses xp').sort({ xp: -1, wins: -1 }).lean();
 
             if (ClaimRecord) {
                 const allClaims = await ClaimRecord.find({}).sort({ createdAt: -1 }).lean();
@@ -1379,7 +1379,7 @@ app.get('/api/users/directory', async (req, res) => {
         if (dbType === 'mongo' && User) {
             rawUsers = await User.find({
                 wallet: { $exists: true, $ne: null, $not: /^Guest/ }
-            }).sort({ xp: -1, wins: -1 }).lean();
+            }).select('wallet name level wins losses xp').sort({ xp: -1, wins: -1 }).lean();
         } else {
             rawUsers = (db.get('users').value() || []).filter(u => u.wallet && !u.wallet.startsWith('Guest'));
         }
