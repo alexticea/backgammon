@@ -2,189 +2,334 @@ const crypto = require('crypto');
 
 const roundSkr = (val) => Math.round(Number(val) * 10000) / 10000;
 
-function cryptoShuffle(list) {
-    const arr = [...list];
-    for (let i = arr.length - 1; i > 0; i--) {
-        const j = crypto.randomInt(0, i + 1);
-        [arr[i], arr[j]] = [arr[j], arr[i]];
-    }
-    return arr;
+function makePairKey(w1, w2) {
+    return [String(w1 || ''), String(w2 || '')].sort().join('__');
 }
 
-function getRoundLabel(maxPlayers, roundIndex) {
-    const totalRounds = Math.log2(maxPlayers); // 2 for 4p, 3 for 8p
-    const roundsFromFinal = totalRounds - 1 - roundIndex;
-    if (roundsFromFinal === 0) return 'FINAL';
-    if (roundsFromFinal === 1) return 'SEMIFINAL';
-    if (roundsFromFinal === 2) return 'QUARTERFINAL';
-    return `ROUND ${roundIndex + 1}`;
-}
-
-function createTournament({ name, maxPlayers, entryFeeSkr, creator }) {
-    const size = Number(maxPlayers) === 8 ? 8 : 4;
+function computePrizeBreakdown(entryFeeSkr, playerCount) {
     const entry = Number(entryFeeSkr) > 0 ? roundSkr(Number(entryFeeSkr)) : 0;
-    const totalPotSkr = roundSkr(entry * size);
-    const firstPrizeSkr = entry > 0 ? roundSkr(totalPotSkr * 0.70) : 0;
-    const secondPrizeSkr = entry > 0 ? roundSkr(totalPotSkr * 0.25) : 0;
-    const feeSkr = entry > 0 ? roundSkr(totalPotSkr - firstPrizeSkr - secondPrizeSkr) : 0;
+    const count = Math.max(0, Number(playerCount) || 0);
+    const totalPotSkr = roundSkr(entry * count);
+    if (entry <= 0 || totalPotSkr <= 0) {
+        return {
+            totalPotSkr: 0,
+            firstPrizeSkr: 0,
+            secondPrizeSkr: 0,
+            organizerFeeSkr: 0,
+            platformFeeSkr: 0
+        };
+    }
+    const firstPrizeSkr = roundSkr(totalPotSkr * 0.60);
+    const secondPrizeSkr = roundSkr(totalPotSkr * 0.25);
+    const organizerFeeSkr = roundSkr(totalPotSkr * 0.10);
+    const platformFeeSkr = roundSkr(totalPotSkr - firstPrizeSkr - secondPrizeSkr - organizerFeeSkr);
+    return { totalPotSkr, firstPrizeSkr, secondPrizeSkr, organizerFeeSkr, platformFeeSkr };
+}
 
+function syncTournamentPrizes(t) {
+    // While open, project pot using joined + pending invites if larger than joined, or exact joined once closed
+    const basisCount = t.status === 'open'
+        ? Math.max(t.players.length, t.players.length + (t.invitedPlayers || []).filter(i => i.status === 'pending').length)
+        : t.players.length;
+    const actualPrizes = computePrizeBreakdown(t.entryFeeSkr, t.players.length);
+    const projectedPrizes = computePrizeBreakdown(t.entryFeeSkr, basisCount);
+
+    t.totalPotSkr = actualPrizes.totalPotSkr;
+    t.firstPrizeSkr = actualPrizes.firstPrizeSkr;
+    t.secondPrizeSkr = actualPrizes.secondPrizeSkr;
+    t.organizerFeeSkr = actualPrizes.organizerFeeSkr;
+    t.platformFeeSkr = actualPrizes.platformFeeSkr;
+    t.projectedPotSkr = projectedPrizes.totalPotSkr;
+    return t;
+}
+
+function createTournament({ name, entryFeeSkr, creator, invitedList = [] }) {
+    const entry = Number(entryFeeSkr) > 0 ? roundSkr(Number(entryFeeSkr)) : 0;
     const id = `trn_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const cleanName = (typeof name === 'string' && name.trim().length > 0)
         ? name.trim().slice(0, 32)
-        : `Play24 Cup #${Math.floor(100 + crypto.randomInt(0, 900))}`;
+        : `Play24 League #${Math.floor(100 + crypto.randomInt(0, 900))}`;
 
-    return {
+    const seenWallets = new Set([creator.wallet]);
+    const cleanInvites = [];
+    for (const inv of (Array.isArray(invitedList) ? invitedList : [])) {
+        if (!inv || !inv.wallet || inv.wallet.startsWith('Guest') || seenWallets.has(inv.wallet)) continue;
+        seenWallets.add(inv.wallet);
+        cleanInvites.push({
+            wallet: inv.wallet,
+            name: inv.name || `${inv.wallet.slice(0, 4)}...${inv.wallet.slice(-4)}`,
+            avatar: (inv.avatar && inv.avatar.length <= 60000) ? inv.avatar : null,
+            level: inv.level || 1,
+            status: 'pending', // 'pending' | 'joined' | 'rejected'
+            invitedAt: Date.now(),
+            respondedAt: null
+        });
+    }
+
+    const t = {
         id,
         name: cleanName,
-        maxPlayers: size,
+        format: 'round_robin',
         entryFeeSkr: entry,
-        totalPotSkr,
-        firstPrizeSkr,
-        secondPrizeSkr,
-        feeSkr,
+        totalPotSkr: 0,
+        projectedPotSkr: 0,
+        firstPrizeSkr: 0,
+        secondPrizeSkr: 0,
+        organizerFeeSkr: 0,
+        platformFeeSkr: 0,
         creatorWallet: creator.wallet,
         creatorName: creator.name,
-        status: 'open', // 'open' | 'in_progress' | 'completed' | 'cancelled'
+        status: 'open', // 'open' (waiting for invites to join) | 'in_progress' (room closed, round-robin playing) | 'completed' | 'cancelled'
         players: [{
             wallet: creator.wallet,
             name: creator.name,
-            avatar: creator.avatar || null,
+            avatar: (creator.avatar && creator.avatar.length <= 60000) ? creator.avatar : null,
             level: creator.level || 1,
-            stats: creator.stats || { wins: 0, losses: 0, xp: 0 },
             paid: entry > 0 ? !!creator.paid : true,
             depositSig: creator.depositSig || null,
             joinedAt: Date.now()
         }],
-        rounds: [],
+        invitedPlayers: cleanInvites,
+        matches: [], // Completed round-robin matches: { pairKey, p1Wallet, p1Name, p2Wallet, p2Name, winnerWallet, loserWallet, reason, playedAt }
         firstPlace: null,
         secondPlace: null,
+        organizerPayout: null,
         payoutProcessed: false,
         createdAt: Date.now(),
-        startedAt: null,
+        closedAt: null,
         completedAt: null
     };
+
+    return syncTournamentPrizes(t);
 }
 
-function startBracket(tournament) {
+function addInvitedPlayer(tournament, target) {
+    if (!tournament || tournament.status !== 'open') {
+        return { ok: false, error: 'Tournament room is already closed.' };
+    }
+    if (!target || !target.wallet || target.wallet.startsWith('Guest')) {
+        return { ok: false, error: 'Invalid player.' };
+    }
+    if (tournament.players.some(p => p.wallet === target.wallet)) {
+        return { ok: false, error: 'Player already joined this tournament.' };
+    }
+    const existing = (tournament.invitedPlayers || []).find(i => i.wallet === target.wallet);
+    if (existing) {
+        if (existing.status === 'pending') {
+            return { ok: false, error: 'Player is already invited.' };
+        }
+        // Re-invite if previously rejected
+        existing.status = 'pending';
+        existing.invitedAt = Date.now();
+        existing.respondedAt = null;
+        if (target.name) existing.name = target.name;
+        syncTournamentPrizes(tournament);
+        return { ok: true, invite: existing };
+    }
+    const inv = {
+        wallet: target.wallet,
+        name: target.name || `${target.wallet.slice(0, 4)}...${target.wallet.slice(-4)}`,
+        avatar: (target.avatar && target.avatar.length <= 60000) ? target.avatar : null,
+        level: target.level || 1,
+        status: 'pending',
+        invitedAt: Date.now(),
+        respondedAt: null
+    };
+    tournament.invitedPlayers.push(inv);
+    syncTournamentPrizes(tournament);
+    return { ok: true, invite: inv };
+}
+
+function checkShouldAutoClose(tournament) {
+    if (!tournament || tournament.status !== 'open') return false;
+    const invites = tournament.invitedPlayers || [];
+    if (invites.length === 0) return false;
+    const anyPending = invites.some(i => i.status === 'pending');
+    if (anyPending) return false;
+    return tournament.players.length >= 2;
+}
+
+function closeTournamentRoom(tournament) {
     if (!tournament || tournament.status !== 'open') {
         return { ok: false, error: 'Tournament is not open.' };
     }
-    if (tournament.players.length !== tournament.maxPlayers) {
-        return { ok: false, error: 'Tournament is not full yet.' };
+    if (tournament.players.length < 2) {
+        return { ok: false, error: 'At least 2 players must join before closing the room.' };
     }
-
-    const seeded = cryptoShuffle(tournament.players);
-    const totalRounds = Math.log2(tournament.maxPlayers);
-    const rounds = [];
-
-    for (let r = 0; r < totalRounds; r++) {
-        const matchesInRound = tournament.maxPlayers / Math.pow(2, r + 1);
-        const roundLabel = getRoundLabel(tournament.maxPlayers, r);
-        const roundMatches = [];
-
-        for (let m = 0; m < matchesInRound; m++) {
-            const p1 = r === 0 ? seeded[m * 2] : null;
-            const p2 = r === 0 ? seeded[m * 2 + 1] : null;
-            roundMatches.push({
-                roundIndex: r,
-                matchIndex: m,
-                roundLabel,
-                p1: p1 ? { wallet: p1.wallet, name: p1.name, avatar: p1.avatar || null, level: p1.level || 1 } : null,
-                p2: p2 ? { wallet: p2.wallet, name: p2.name, avatar: p2.avatar || null, level: p2.level || 1 } : null,
-                status: 'pending', // 'pending' | 'playing' | 'completed'
-                roomId: null,
-                winnerWallet: null,
-                loserWallet: null,
-                reason: null
-            });
-        }
-        rounds.push(roundMatches);
-    }
-
-    tournament.rounds = rounds;
     tournament.status = 'in_progress';
-    tournament.startedAt = Date.now();
-    return { ok: true, rounds };
+    tournament.closedAt = Date.now();
+    // Mark any remaining pending invites as expired/rejected once room closes
+    for (const inv of (tournament.invitedPlayers || [])) {
+        if (inv.status === 'pending') {
+            inv.status = 'rejected';
+            inv.respondedAt = Date.now();
+        }
+    }
+    syncTournamentPrizes(tournament);
+    return { ok: true };
 }
 
-function recordMatchResult(tournament, roundIndex, matchIndex, winnerWallet, loserWallet, reason = 'win') {
-    if (!tournament || tournament.status !== 'in_progress') {
-        return { ok: false, error: 'Tournament not in progress.' };
-    }
-    const round = tournament.rounds[roundIndex];
-    if (!round || !round[matchIndex]) {
-        return { ok: false, error: 'Match not found in bracket.' };
-    }
-    const match = round[matchIndex];
-    if (match.status === 'completed') {
-        return { ok: false, error: 'Match already recorded.' };
-    }
+function computeStandings(tournament) {
+    const players = tournament.players || [];
+    const matches = tournament.matches || [];
+    const map = new Map();
 
-    const winnerObj = (match.p1 && match.p1.wallet === winnerWallet)
-        ? match.p1
-        : ((match.p2 && match.p2.wallet === winnerWallet) ? match.p2 : { wallet: winnerWallet, name: winnerWallet.slice(0, 6), avatar: null, level: 1 });
-    const loserObj = (match.p1 && match.p1.wallet === loserWallet)
-        ? match.p1
-        : ((match.p2 && match.p2.wallet === loserWallet) ? match.p2 : { wallet: loserWallet, name: loserWallet.slice(0, 6), avatar: null, level: 1 });
-
-    match.status = 'completed';
-    match.winnerWallet = winnerObj.wallet;
-    match.loserWallet = loserObj.wallet;
-    match.reason = reason;
-
-    const isFinal = roundIndex === tournament.rounds.length - 1;
-    if (isFinal) {
-        tournament.status = 'completed';
-        tournament.completedAt = Date.now();
-        tournament.firstPlace = {
-            wallet: winnerObj.wallet,
-            name: winnerObj.name,
-            payoutSkr: tournament.firstPrizeSkr,
-            payoutSig: null
-        };
-        tournament.secondPlace = {
-            wallet: loserObj.wallet,
-            name: loserObj.name,
-            payoutSkr: tournament.secondPrizeSkr,
-            payoutSig: null
-        };
-        return { ok: true, completed: true, firstPlace: tournament.firstPlace, secondPlace: tournament.secondPlace };
+    for (const p of players) {
+        map.set(p.wallet, {
+            wallet: p.wallet,
+            name: p.name,
+            level: p.level || 1,
+            paid: !!p.paid,
+            played: 0,
+            wins: 0,
+            losses: 0,
+            points: 0,
+            joinedAt: p.joinedAt || 0
+        });
     }
 
-    // Advance winner to next round
-    const nextRoundIndex = roundIndex + 1;
-    const nextMatchIndex = Math.floor(matchIndex / 2);
-    const nextSlot = (matchIndex % 2 === 0) ? 'p1' : 'p2';
-    const nextMatch = tournament.rounds[nextRoundIndex][nextMatchIndex];
-    nextMatch[nextSlot] = {
-        wallet: winnerObj.wallet,
-        name: winnerObj.name,
-        avatar: winnerObj.avatar || null,
-        level: winnerObj.level || 1
+    const headToHead = new Map(); // pairKey -> winnerWallet
+    for (const m of matches) {
+        const w = map.get(m.winnerWallet);
+        const l = map.get(m.loserWallet);
+        if (w) {
+            w.played += 1;
+            w.wins += 1;
+            w.points += 3;
+        }
+        if (l) {
+            l.played += 1;
+            l.losses += 1;
+        }
+        if (m.pairKey && m.winnerWallet) {
+            headToHead.set(m.pairKey, m.winnerWallet);
+        }
+    }
+
+    const rows = Array.from(map.values());
+    rows.sort((a, b) => {
+        if (b.points !== a.points) return b.points - a.points;
+        if (b.wins !== a.wins) return b.wins - a.wins;
+        // Direct head-to-head tiebreaker
+        const pk = makePairKey(a.wallet, b.wallet);
+        const h2hWinner = headToHead.get(pk);
+        if (h2hWinner === a.wallet) return -1;
+        if (h2hWinner === b.wallet) return 1;
+        if (a.losses !== b.losses) return a.losses - b.losses;
+        return a.joinedAt - b.joinedAt;
+    });
+
+    const n = players.length;
+    const totalMatches = n >= 2 ? (n * (n - 1)) / 2 : 0;
+    return {
+        standings: rows.map((r, idx) => ({ ...r, rank: idx + 1 })),
+        totalMatches,
+        completedMatches: matches.length
+    };
+}
+
+function hasPairPlayed(tournament, w1, w2) {
+    const pk = makePairKey(w1, w2);
+    return (tournament.matches || []).some(m => m.pairKey === pk);
+}
+
+function recordRoundRobinMatch(tournament, winnerWallet, loserWallet, reason = 'win') {
+    if (!tournament || (tournament.status !== 'open' && tournament.status !== 'in_progress')) {
+        return { ok: false, error: 'Tournament is not active.' };
+    }
+    const pWin = tournament.players.find(p => p.wallet === winnerWallet);
+    const pLose = tournament.players.find(p => p.wallet === loserWallet);
+    if (!pWin || !pLose) {
+        return { ok: false, error: 'Players are not in this tournament.' };
+    }
+    const pk = makePairKey(winnerWallet, loserWallet);
+    if (hasPairPlayed(tournament, winnerWallet, loserWallet)) {
+        return { ok: false, error: 'This matchup was already played.' };
+    }
+
+    tournament.matches.push({
+        pairKey: pk,
+        p1Wallet: pWin.wallet,
+        p1Name: pWin.name,
+        p2Wallet: pLose.wallet,
+        p2Name: pLose.name,
+        winnerWallet: pWin.wallet,
+        loserWallet: pLose.wallet,
+        reason,
+        playedAt: Date.now()
+    });
+
+    syncTournamentPrizes(tournament);
+    const { standings, totalMatches, completedMatches } = computeStandings(tournament);
+
+    // Check if ALL matches are complete (only finalize once room is closed!)
+    if (tournament.status === 'in_progress' && totalMatches > 0 && completedMatches >= totalMatches) {
+        return finalizeTournament(tournament);
+    }
+
+    return { ok: true, completed: false, standings, totalMatches, completedMatches };
+}
+
+function finalizeTournament(tournament) {
+    syncTournamentPrizes(tournament);
+    const { standings, totalMatches, completedMatches } = computeStandings(tournament);
+    const first = standings[0] || null;
+    const second = standings[1] || null;
+
+    tournament.status = 'completed';
+    tournament.completedAt = Date.now();
+    tournament.firstPlace = first ? {
+        wallet: first.wallet,
+        name: first.name,
+        wins: first.wins,
+        losses: first.losses,
+        points: first.points,
+        payoutSkr: tournament.firstPrizeSkr,
+        payoutSig: null
+    } : null;
+    tournament.secondPlace = second ? {
+        wallet: second.wallet,
+        name: second.name,
+        wins: second.wins,
+        losses: second.losses,
+        points: second.points,
+        payoutSkr: tournament.secondPrizeSkr,
+        payoutSig: null
+    } : null;
+    tournament.organizerPayout = {
+        wallet: tournament.creatorWallet,
+        name: tournament.creatorName,
+        payoutSkr: tournament.organizerFeeSkr,
+        payoutSig: null
     };
 
-    const nextMatchReady = !!(nextMatch.p1 && nextMatch.p2 && nextMatch.status === 'pending');
     return {
         ok: true,
-        completed: false,
-        nextRoundIndex,
-        nextMatchIndex,
-        nextMatchReady,
-        nextMatch
+        completed: true,
+        standings,
+        totalMatches,
+        completedMatches,
+        firstPlace: tournament.firstPlace,
+        secondPlace: tournament.secondPlace,
+        organizerPayout: tournament.organizerPayout
     };
 }
 
 function serializeTournament(t) {
     if (!t) return null;
+    syncTournamentPrizes(t);
+    const { standings, totalMatches, completedMatches } = computeStandings(t);
     return {
         id: t.id,
         name: t.name,
-        maxPlayers: t.maxPlayers,
+        format: 'round_robin',
         entryFeeSkr: t.entryFeeSkr,
         totalPotSkr: t.totalPotSkr,
+        projectedPotSkr: t.projectedPotSkr,
         firstPrizeSkr: t.firstPrizeSkr,
         secondPrizeSkr: t.secondPrizeSkr,
-        feeSkr: t.feeSkr,
+        organizerFeeSkr: t.organizerFeeSkr,
+        platformFeeSkr: t.platformFeeSkr,
         creatorWallet: t.creatorWallet,
         creatorName: t.creatorName,
         status: t.status,
@@ -193,32 +338,40 @@ function serializeTournament(t) {
             name: p.name,
             avatar: (p.avatar && p.avatar.length <= 60000) ? p.avatar : null,
             level: p.level || 1,
-            paid: !!p.paid
+            paid: !!p.paid,
+            joinedAt: p.joinedAt
         })),
-        rounds: (t.rounds || []).map(r => r.map(m => ({
-            roundIndex: m.roundIndex,
-            matchIndex: m.matchIndex,
-            roundLabel: m.roundLabel,
-            p1: m.p1 ? { wallet: m.p1.wallet, name: m.p1.name, level: m.p1.level || 1 } : null,
-            p2: m.p2 ? { wallet: m.p2.wallet, name: m.p2.name, level: m.p2.level || 1 } : null,
-            status: m.status,
-            roomId: m.roomId || null,
-            winnerWallet: m.winnerWallet || null,
-            loserWallet: m.loserWallet || null,
-            reason: m.reason || null
-        }))),
+        invitedPlayers: (t.invitedPlayers || []).map(i => ({
+            wallet: i.wallet,
+            name: i.name,
+            level: i.level || 1,
+            status: i.status,
+            invitedAt: i.invitedAt
+        })),
+        matches: (t.matches || []).map(m => ({ ...m })),
+        standings,
+        totalMatches,
+        completedMatches,
         firstPlace: t.firstPlace ? { ...t.firstPlace } : null,
         secondPlace: t.secondPlace ? { ...t.secondPlace } : null,
+        organizerPayout: t.organizerPayout ? { ...t.organizerPayout } : null,
         createdAt: t.createdAt,
-        startedAt: t.startedAt,
+        closedAt: t.closedAt,
         completedAt: t.completedAt
     };
 }
 
 module.exports = {
+    makePairKey,
+    computePrizeBreakdown,
+    syncTournamentPrizes,
     createTournament,
-    startBracket,
-    recordMatchResult,
-    serializeTournament,
-    getRoundLabel
+    addInvitedPlayer,
+    checkShouldAutoClose,
+    closeTournamentRoom,
+    computeStandings,
+    hasPairPlayed,
+    recordRoundRobinMatch,
+    finalizeTournament,
+    serializeTournament
 };
