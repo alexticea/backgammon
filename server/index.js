@@ -17,6 +17,7 @@ const mongoose = require('mongoose');
 const gameEngine = require('./gameEngine');
 const tournamentEngine = require('./tournamentEngine');
 const { Connection, Keypair, PublicKey, Transaction, clusterApiUrl } = require('@solana/web3.js');
+const { TldParser } = require('@onsol/tldparser');
 const {
     getAssociatedTokenAddress,
     createAssociatedTokenAccountInstruction,
@@ -221,6 +222,7 @@ const SKR_MULTIPLIER = 1_000_000; // 6 decimals
 const PLATFORM_FEE_RATE = 0.05;   // 5% platform fee
 const SOLANA_RPC = process.env.SOLANA_RPC || clusterApiUrl('mainnet-beta');
 const connection = new Connection(SOLANA_RPC, 'confirmed');
+const tldParser = new TldParser(connection);
 
 let escrowKeyPair = null;
 if (process.env.ESCROW_PRIVATE_KEY) {
@@ -332,16 +334,64 @@ async function resolveVerifiedSkrDomainOnServer(wallet, forceRefresh = false) {
         return { ok: true, domain: cached.domain };
     }
     try {
-        const data = await fetchJsonWithTimeout(`https://api.tld.house/v1/reverse-lookup/skr/${encodeURIComponent(wallet)}`, 5000);
-        const domain = (data && typeof data.domain === 'string' && data.domain.trim().toLowerCase().endsWith('.skr'))
-            ? data.domain.trim()
-            : null;
+        const ownerPk = new PublicKey(wallet);
+        let domain = null;
+
+        // 1. Check user's configured AllDomains MainDomain first (if it's a .skr domain)
+        try {
+            const mainDom = await tldParser.getMainDomain(ownerPk);
+            if (mainDom && typeof mainDom.domain === 'string') {
+                const full = mainDom.domain.toLowerCase().endsWith('.skr')
+                    ? mainDom.domain.trim()
+                    : (mainDom.tld === '.skr' ? `${mainDom.domain.trim()}.skr` : null);
+                if (full && full.toLowerCase().endsWith('.skr')) {
+                    domain = full;
+                }
+            }
+        } catch (e) {
+            // Many Seeker wallets never set a MainDomain account — fall through to getParsedAllUserDomainsFromTld!
+        }
+
+        // 2. Direct on-chain Solana Mainnet lookup for all .skr domains owned by this wallet (e.g. lorena.skr)
+        if (!domain) {
+            const skrDomains = await tldParser.getParsedAllUserDomainsFromTld(ownerPk, 'skr');
+            if (Array.isArray(skrDomains) && skrDomains.length > 0) {
+                const found = skrDomains.find(d => d && typeof d.domain === 'string' && d.domain.trim().toLowerCase().endsWith('.skr'));
+                if (found) {
+                    domain = found.domain.trim();
+                }
+            }
+        }
+
         skrDomainCache.set(wallet, { domain, ts: Date.now() });
+        if (domain) {
+            console.log(`[ANS-SKR] Resolved on-chain .skr domain for ${wallet}: ${domain}`);
+        }
         return { ok: true, domain };
     } catch (e) {
+        console.warn(`[ANS-SKR] On-chain lookup failed for ${wallet}:`, e.message);
         return { ok: false, domain: null };
     }
 }
+
+app.get('/api/skr-domain/:wallet', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const wallet = String(req.params.wallet || '').trim();
+    if (!wallet || wallet.startsWith('Guest')) {
+        return res.json({ wallet, domain: null });
+    }
+    const force = req.query.refresh === '1';
+    const r = await resolveVerifiedSkrDomainOnServer(wallet, force);
+    if (r.ok && r.domain) {
+        try {
+            const u = await getUser(wallet);
+            if (u && u.name !== r.domain) {
+                await updateUserProfile(wallet, r.domain, null);
+            }
+        } catch (e) { }
+    }
+    res.json({ wallet, domain: r.domain || null, ok: r.ok });
+});
 
 // Cleanup expired auth nonces periodically
 setInterval(() => {
@@ -1314,6 +1364,13 @@ app.get('/api/profile/:wallet', async (req, res) => {
             return res.status(400).json({ error: 'Invalid wallet' });
         }
         const user = await getUser(w);
+        if (!hasVerifiedSkrDomain(user.name)) {
+            const skrRes = await resolveVerifiedSkrDomainOnServer(w, false);
+            if (skrRes.ok && skrRes.domain) {
+                await updateUserProfile(w, skrRes.domain, null);
+                user.name = skrRes.domain;
+            }
+        }
         let history = [];
         if (dbType === 'mongo' && MatchHistory) {
             const rows = await MatchHistory.find({
@@ -2058,6 +2115,13 @@ io.on('connection', (socket) => {
             if (!w.startsWith('Guest')) {
                 try {
                     const user = await getUser(w);
+        if (!hasVerifiedSkrDomain(user.name)) {
+            const skrRes = await resolveVerifiedSkrDomainOnServer(w, false);
+            if (skrRes.ok && skrRes.domain) {
+                await updateUserProfile(w, skrRes.domain, null);
+                user.name = skrRes.domain;
+            }
+        }
                     const latest = onlineUsersMap.get(socket.id);
                     if (latest && latest.wallet === w) {
                         latest.name = user.name || latest.name;
@@ -2581,9 +2645,9 @@ io.on('connection', (socket) => {
 
                 const user = await getUser(wallet);
 
-                // NEVER trust arbitrary .skr names from clients — verify on-chain from server!
+                // NEVER trust arbitrary .skr names from clients — verify 100% on-chain from Solana Mainnet!
                 let allowedName = undefined;
-                if (isAuthenticated && !hasVerifiedSkrDomain(user.name)) {
+                if (!hasVerifiedSkrDomain(user.name)) {
                     const skrLookup = await resolveVerifiedSkrDomainOnServer(wallet, false);
                     if (skrLookup.ok && skrLookup.domain) {
                         allowedName = skrLookup.domain;
